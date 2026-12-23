@@ -51,3 +51,113 @@ test "client settings are JSON with the command in its place" {
     let doc = std.json.Value.parse(client_config(Client.OpenCode, "mine", path))?
     assert doc.get_view("mcp").is_some()
 }
+
+priv const MODERN: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+/// The `result`, or the error code as a number, of the reply to a request.
+priv fn error_of(reply: str) -> i64 fails { std.json.Bad } {
+    let doc = std.json.Value.parse(reply)?
+    let .Some(error) = doc.get_view("error") else { return 0 }
+    let .Some(code) = error.get_view("code") else { return 1 }
+    code.as_i64() ?? 1
+}
+
+test "initialize answers the version asked for, or the newest with a handshake" {
+    provide { Tools.Echo() } {
+        for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let said = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$v\"}}")
+            assert said.contains("\"protocolVersion\":\"$v\"")
+        }
+        for v in ["1.0", "2026-07-28", "2099-01-01"] {
+            let said = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$v\"}}")
+            assert said.contains("\"protocolVersion\":\"2025-11-25\"")
+        }
+        // Clients of those revisions don't get the newer fields.
+        assert !ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").contains("resultType")
+        assert ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    }
+}
+
+test "2026-07-28 needs no handshake" {
+    provide { Tools.Echo() } {
+        let found = ask("{\"jsonrpc\":\"2.0\",\"id\":\"d\",\"method\":\"server/discover\",\"params\":{$MODERN}}")
+        let doc = std.json.Value.parse(found)?
+        let .Some(result) = doc.get_view("result") else { assert false; return }
+        for key in ["resultType", "supportedVersions", "capabilities", "ttlMs", "cacheScope", "_meta"] {
+            assert result.get_view(key).is_some()
+        }
+        let list = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$MODERN}}")
+        assert list.contains("\"resultType\":\"complete\"") && list.contains("\"ttlMs\":0") && list.contains("\"cacheScope\"")
+        let call = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"x\":1},$MODERN}}")
+        assert call.contains("\"resultType\":\"complete\"") && call.contains("io.modelcontextprotocol/serverInfo")
+        assert !call.contains("ttlMs")
+        // Removed in this revision.
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{$MODERN}}"))? == -32601
+    }
+}
+
+test "a version that isn't spoken or an incomplete _meta is refused" {
+    provide { Tools.Echo() } {
+        let old = MODERN.replace("2026-07-28", "1900-01-01")
+        let said = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$old}}")
+        assert error_of(said)? == -32022
+        assert said.contains("\"data\":{\"supported\":[\"2026-07-28\"],\"requested\":\"1900-01-01\"}")
+        for meta in [
+            "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}",
+            "{\"io.modelcontextprotocol/clientCapabilities\":{}}",
+            "{\"io.modelcontextprotocol/protocolVersion\":7,\"io.modelcontextprotocol/clientCapabilities\":{}}",
+        ] {
+            assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":$meta}}"))? == -32602
+        }
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}"))? == -32602
+        // Other metadata, such as a progress token, doesn't make a request modern.
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":1}}}"))? == 0
+    }
+}
+
+test "messages that break JSON-RPC are refused" {
+    provide { Tools.Echo() } {
+        for bad in ["1", "\"x\"", "null", "[]", "{}", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}"] {
+            let said = ask(bad)
+            assert error_of(said)? == -32600
+            assert said.contains("\"id\":null")
+        }
+        let old = ask("{\"id\":4,\"method\":\"ping\"}")
+        assert error_of(old)? == -32600 && old.contains("\"id\":4")
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":5}"))? == -32600
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":[1]}"))? == -32602
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":\"x\"}}"))? == -32602
+        assert error_of(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":[1]}}"))? == -32602
+    }
+}
+
+test "responses get no reply and batches get one array" {
+    provide { Tools.Echo() } {
+        assert handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", "t", "1").is_none()
+        assert handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"\"}}", "t", "1").is_none()
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert handle("[$note,$note]", "t", "1").is_none()
+        let doc = std.json.Value.parse(ask("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},$note,3,{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]"))?
+        assert doc.is_array() && doc.len() == 3
+    }
+}
+
+priv layer Tools.Sloppy(): Tools {
+    fn list() -> Vec<Tool> {
+        [
+            Tool { name: "lines", description: "a\nb", input_schema: "{\n  \"type\": \"object\"\n}\n" },
+            Tool { name: "broken", description: "", input_schema: "{oops" },
+        ]
+    }
+    fn call(_name: str, _arguments: str) -> str fails { ToolError } { "one\ntwo" }
+}
+
+test "a reply never has a line break inside" {
+    provide { Tools.Sloppy() } {
+        let list = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        assert !list.contains("\n") && error_of(list)? == 0
+        assert list.contains("\"name\":\"broken\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}")
+        assert !ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lines\"}}").contains("\n")
+    }
+}

@@ -5,7 +5,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server library for
 handshake, `tools/list`, `tools/call`, errors and notifications.
 
 ```
-Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.2.0" } }
+Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.3.0" } }
 ```
 
 ```
@@ -30,5 +30,18 @@ Arguments arrive as JSON text; read them with `std.json`. Tools only: no resourc
 
 `client_config(client, name, command)` gives the settings that make Claude Code, OpenCode or Cursor
 start your server.
+
+## Standards
+
+| Document | What is covered |
+| --- | --- |
+| [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) | stdio transport, per-request `_meta`, `server/discover`, `tools/list`, `tools/call` |
+| MCP 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 | the same tools after an `initialize` handshake, `ping`, and batches |
+| [JSON-RPC 2.0](https://www.jsonrpc.org/specification) | requests, notifications, batches and error codes |
+
+Not covered: the HTTP transport, resources, prompts, subscriptions, progress, cancellation (calls
+run one at a time, so there is nothing to cancel by the time it is read) and asking the client for
+more input. `inputSchema` is sent, not checked: your tool gets the arguments as they came and
+should fail with a `ToolError` that says what is wrong with them.
 
 `blood test` runs the tests. MIT license.

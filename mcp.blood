@@ -3,7 +3,12 @@
 /// message at a time over your own transport.
 namespace mcp
 
-pub const PROTOCOL_VERSION: str = "2025-06-18"
+/// The newest revision spoken. Each of its requests carries its own version and nothing is
+/// remembered between them.
+pub const PROTOCOL_VERSION: str = "2026-07-28"
+
+/// Newest of the revisions that start with an `initialize` handshake.
+pub const LEGACY_VERSION: str = "2025-11-25"
 
 /// Largest message accepted.
 priv const MAX_LINE: u64 = 4194304
@@ -11,7 +16,8 @@ priv const MAX_LINE: u64 = 4194304
 pub struct Tool {
     name: str
     description: str
-    /// A JSON Schema object for the arguments, as text.
+    /// A JSON Schema object for the arguments, as text. One that isn't a JSON object is sent as
+    /// `{"type":"object"}`, so that a slip in one tool doesn't hide the others.
     input_schema: str
 }
 
@@ -22,6 +28,8 @@ pub struct ToolError {
 }
 
 pub service Tools {
+    /// The same tools in the same order every time, so that clients can cache the list. Names are
+    /// unique, of 1 to 128 letters, digits, `_`, `-` and `.`.
     fn list() -> Vec<Tool>;
     /// Runs `name` with the `arguments` object of the request, as JSON text (`{}` when absent).
     fn call(name: str, arguments: str) -> str fails { ToolError };
@@ -39,45 +47,194 @@ priv fn refuse(id: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}}}"
 }
 
-priv fn field(object: std.json.Value, key: str) -> Option<str> {
-    let .Some(value) = object.get_view(key) else { return .None }
-    .Some(value.encode())
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+priv const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+
+priv const PARSE_ERROR: i64 = -32700
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const UNSUPPORTED_VERSION: i64 = -32022
+
+/// The revision answered to a client that opens with `initialize` asking for `wanted`: the same
+/// one if it is spoken, or the newest with a handshake.
+priv fn negotiated(wanted: str) -> str {
+    for known in ["2024-11-05", "2025-03-26", "2025-06-18"] {
+        if wanted == known {
+            return wanted.clone()
+        }
+    }
+    LEGACY_VERSION.clone()
 }
 
-priv fn text_field(object: std.json.Value, key: str) -> str {
-    let .Some(value) = object.get_view(key) else { return "" }
-    value.as_str() ?? ""
+/// How a request asks to be served.
+priv enum Era {
+    /// No version in it: the client uses, or is about to use, the handshake.
+    Legacy,
+    Modern,
+    /// It has to be refused with this code, message and `data` (JSON, or empty).
+    Bad { code: i64, message: str, data: str },
 }
 
-/// Answers one JSON-RPC message, or `.None` for notifications, which get no reply.
+priv fn era_of(params: std.json.Value) -> Era {
+    let .Some(meta) = params.get_view("_meta") else { return .Legacy }
+    let version = meta.get_view(META_VERSION)
+    let capabilities = meta.get_view(META_CAPABILITIES)
+    if version.is_none() && capabilities.is_none() && meta.get_view(META_CLIENT).is_none() {
+        return .Legacy
+    }
+    let .Some(asked) = version else {
+        return .Bad { code: INVALID_PARAMS, message: "missing _meta $META_VERSION", data: "" }
+    }
+    let .Some(wanted) = asked.as_str() else {
+        return .Bad { code: INVALID_PARAMS, message: "$META_VERSION is not a string", data: "" }
+    }
+    if wanted != PROTOCOL_VERSION {
+        return .Bad {
+            code: UNSUPPORTED_VERSION,
+            message: "Unsupported protocol version",
+            data: "{\"supported\":[${quote(PROTOCOL_VERSION)}],\"requested\":${quote(wanted)}}",
+        }
+    }
+    let has_capabilities: bool = match capabilities {
+        .Some(value) => value.is_object(),
+        .None => false,
+    }
+    if !has_capabilities {
+        return .Bad { code: INVALID_PARAMS, message: "missing _meta $META_CAPABILITIES", data: "" }
+    }
+    .Modern
+}
+
+/// An `id` as JSON when it is one MCP allows: a string or an integer, never null.
+priv fn request_id(value: std.json.Value) -> Option<str> {
+    if value.is_str() || value.as_i64().is_some() || value.as_u64().is_some() {
+        .Some(value.encode())
+    } else {
+        .None
+    }
+}
+
+/// `schema` on one line, since a message can't contain line breaks.
+priv fn schema_json(schema: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(schema)?) } catch { _ => .None }
+    let .Some(value) = move parsed else { return "{\"type\":\"object\"}" }
+    if value.is_object() { value.encode() } else { "{\"type\":\"object\"}" }
+}
+
+/// Answers one JSON-RPC message, or `.None` for what gets no reply: notifications and responses.
+///
+/// Speaks MCP 2026-07-28, where each request brings its version in `_meta`, and the revisions
+/// with an `initialize` handshake from 2024-11-05 to 2025-11-25. It keeps nothing between calls.
+/// A JSON array is a batch, which the 2024-11-05 and 2025-03-26 revisions allow.
 pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> needs { Tools } {
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
-    let .Some(request) = move parsed else { return .Some(refuse("null", -32700, "parse error")) }
-    let method: str = text_field(request, "method")
-    let .Some(id) = field(request, "id") else { return .None }
+    let .Some(message) = move parsed else { return .Some(refuse("null", PARSE_ERROR, "parse error")) }
+    if !message.is_array() {
+        return answer(message, server_name, server_version)
+    }
+    if message.len() == 0 {
+        return .Some(refuse("null", INVALID_REQUEST, "empty batch"))
+    }
+    let out: str = ""
+    for i in 0..message.len() {
+        let .Some(item) = message.at_view(i) else { break }
+        if answer(item, server_name, server_version) is .Some(one) {
+            out.push(if out.is_empty() { "" } else { "," })
+            out.push(one)
+        }
+    }
+    if out.is_empty() { .None } else { .Some("[$out]") }
+}
+
+priv fn answer(request: std.json.Value, server_name: str, server_version: str) -> Option<str> needs { Tools } {
+    if !request.is_object() {
+        return .Some(refuse("null", INVALID_REQUEST, "a message is an object"))
+    }
+    let method_field = request.get_view("method")
+    let id_field = request.get_view("id")
+    if method_field.is_none() && (request.get_view("result").is_some() || request.get_view("error").is_some()) {
+        // A response. None is expected, and answering one could start a loop.
+        return .None
+    }
+    let id: str = "null"
+    if id_field is .Some(value) {
+        let .Some(good) = request_id(value) else {
+            return .Some(refuse("null", INVALID_REQUEST, "id must be a string or an integer"))
+        }
+        id = good.clone()
+    }
+    let version: str = match request.get_view("jsonrpc") {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+    if version != "2.0" {
+        return .Some(refuse(id, INVALID_REQUEST, "jsonrpc must be \"2.0\""))
+    }
+    let method: str = match method_field {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
     if method.is_empty() {
-        return .Some(refuse(id, -32600, "invalid request"))
+        return .Some(refuse(id, INVALID_REQUEST, "method must be a string"))
+    }
+    if id_field.is_none() {
+        return .None
+    }
+    let nothing: std.json.Value = std.json.Value.parse("{}") ?? std.json.Value.Null
+    let params = request.get_view("params") ?? nothing
+    if !params.is_object() {
+        return .Some(refuse(id, INVALID_PARAMS, "params must be an object"))
     }
     if method == "initialize" {
-        return .Some(reply(id, "{\"protocolVersion\":${quote(PROTOCOL_VERSION)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${quote(server_name)},\"version\":${quote(server_version)}}}"))
+        let wanted: str = match params.get_view("protocolVersion") {
+            .Some(value) => value.as_str() ?? "",
+            .None => "",
+        }
+        return .Some(reply(id, "{\"protocolVersion\":${quote(negotiated(wanted))},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${quote(server_name)},\"version\":${quote(server_version)}}}"))
     }
-    if method == "ping" {
+    let modern: bool = match era_of(params) {
+        .Legacy => false,
+        .Modern => true,
+        .Bad { code, message, data } => {
+            let extra: str = if data.is_empty() { "" } else { ",\"data\":$data" }
+            return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}$extra}}")
+        }
+    }
+    // What the 2026-07-28 revision adds to every result, and to those a client may cache.
+    let tail: str = if modern {
+        ",\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":${quote(server_name)},\"version\":${quote(server_version)}}}"
+    } else {
+        ""
+    }
+    let cache: str = if modern { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
+    if method == "server/discover" {
+        if !modern {
+            return .Some(refuse(id, INVALID_PARAMS, "missing _meta $META_VERSION"))
+        }
+        return .Some(reply(id, "{\"supportedVersions\":[${quote(PROTOCOL_VERSION)}],\"capabilities\":{\"tools\":{}}$cache$tail}"))
+    }
+    if method == "ping" && !modern {
         return .Some(reply(id, "{}"))
     }
     if method == "tools/list" {
+        if params.get_view("cursor") is .Some(cursor) {
+            if !cursor.is_null() {
+                // The list has one page, so no cursor was ever given out.
+                return .Some(refuse(id, INVALID_PARAMS, "invalid cursor"))
+            }
+        }
         let out: str = ""
         for tool in Tools.list() {
             if !out.is_empty() {
                 out.push(",")
             }
-            out.push("{\"name\":${quote(tool.name)},\"description\":${quote(tool.description)},\"inputSchema\":${tool.input_schema}}")
+            out.push("{\"name\":${quote(tool.name)},\"description\":${quote(tool.description)},\"inputSchema\":${schema_json(tool.input_schema)}}")
         }
-        return .Some(reply(id, "{\"tools\":[$out]}"))
+        return .Some(reply(id, "{\"tools\":[$out]$cache$tail}"))
     }
     if method == "tools/call" {
-        let .Some(params) = request.get_view("params") else {
-            return .Some(refuse(id, -32602, "missing params"))
-        }
         let name: str = match params.get_view("name") {
             .Some(value) => value.as_str() ?? "",
             .None => "",
@@ -89,11 +246,14 @@ pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> n
             }
         }
         if !known {
-            return .Some(refuse(id, -32602, "unknown tool: $name"))
+            return .Some(refuse(id, INVALID_PARAMS, "Unknown tool: $name"))
         }
-        let arguments: str = match params.get_view("arguments") {
-            .Some(value) => value.encode(),
-            .None => "{}",
+        let arguments: str = "{}"
+        if params.get_view("arguments") is .Some(value) {
+            if !value.is_object() {
+                return .Some(refuse(id, INVALID_PARAMS, "arguments must be an object"))
+            }
+            arguments = value.encode()
         }
         let failed: bool = false
         let text: str = try { Tools.call(name, arguments)? } catch {
@@ -102,9 +262,9 @@ pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> n
                 message.clone()
             }
         }
-        return .Some(reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$failed}"))
+        return .Some(reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$failed$tail}"))
     }
-    .Some(refuse(id, -32601, "method not found: $method"))
+    .Some(refuse(id, METHOD_NOT_FOUND, "method not found: $method"))
 }
 
 /// Reads messages from standard input until it closes, writing each reply on its own line.
@@ -125,8 +285,8 @@ pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio
             if line.is_empty() {
                 continue
             }
-            if handle(line, server_name, server_version) is .Some(answer) {
-                std.sys.Stdio.write_out(std.bytes.of_str("$answer\n"))?
+            if handle(line, server_name, server_version) is .Some(sent) {
+                std.sys.Stdio.write_out(std.bytes.of_str("$sent\n"))?
             }
         }
         if pending.len() > MAX_LINE {
