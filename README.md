@@ -5,7 +5,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server library for
 handshake, `tools/list`, `tools/call`, errors and notifications.
 
 ```
-Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.1.0" } }
+Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.2.0" } }
 ```
 
 ```
@@ -27,5 +27,8 @@ pub fn main() -> u8 {
 ```
 
 Arguments arrive as JSON text; read them with `std.json`. Tools only: no resources or prompts.
+
+`client_config(client, name, command)` gives the settings that make Claude Code, OpenCode or Cursor
+start your server.
 
 `blood test` runs the tests. MIT license.

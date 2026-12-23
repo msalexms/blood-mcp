@@ -1,0 +1,22 @@
+/// The settings that make an assistant start your server over stdio.
+namespace mcp
+
+@derive(Copy, Eq)
+pub enum Client {
+    ClaudeCode,
+    OpenCode,
+    Cursor,
+}
+
+/// The JSON to merge into the settings of `client` so it starts `command` as the server `name`.
+pub fn client_config(client: Client, name: str, command: str) -> str {
+    match client {
+        .ClaudeCode => servers(name, command),
+        .Cursor => servers(name, command),
+        .OpenCode => "{\n  \"mcp\": {\n    ${quote(name)}: {\n      \"type\": \"local\",\n      \"command\": [${quote(command)}]\n    }\n  }\n}\n",
+    }
+}
+
+priv fn servers(name: str, command: str) -> str {
+    "{\n  \"mcpServers\": {\n    ${quote(name)}: {\n      \"command\": ${quote(command)}\n    }\n  }\n}\n"
+}

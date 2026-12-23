@@ -38,3 +38,16 @@ test "notifications get no reply and bad messages get errors" {
         assert ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"other\"}}").contains("-32602")
     }
 }
+
+test "client settings are JSON with the command in its place" {
+    let path = "C:\\my apps\\server.exe"
+    for client in [Client.ClaudeCode, Client.Cursor] {
+        let doc = std.json.Value.parse(client_config(client, "mine", path))?
+        let .Some(list) = doc.get_view("mcpServers") else { assert false; return }
+        let .Some(entry) = list.get_view("mine") else { assert false; return }
+        let .Some(command) = entry.get_view("command") else { assert false; return }
+        assert (command.as_str() ?? "") == path
+    }
+    let doc = std.json.Value.parse(client_config(Client.OpenCode, "mine", path))?
+    assert doc.get_view("mcp").is_some()
+}
