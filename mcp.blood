@@ -1,0 +1,136 @@
+/// The server side of the Model Context Protocol (MCP) for tools, over newline-delimited
+/// JSON-RPC 2.0. Provide the `Tools` service with a layer and call `serve`, or feed `handle` one
+/// message at a time over your own transport.
+namespace mcp
+
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+
+/// Largest message accepted.
+priv const MAX_LINE: u64 = 4194304
+
+pub struct Tool {
+    name: str
+    description: str
+    /// A JSON Schema object for the arguments, as text.
+    input_schema: str
+}
+
+/// A tool that failed: the message is shown to the model, which may try again.
+@derive(std.Show)
+pub struct ToolError {
+    message: str
+}
+
+pub service Tools {
+    fn list() -> Vec<Tool>;
+    /// Runs `name` with the `arguments` object of the request, as JSON text (`{}` when absent).
+    fn call(name: str, arguments: str) -> str fails { ToolError };
+}
+
+priv fn quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn reply(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn refuse(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}}}"
+}
+
+priv fn field(object: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = object.get_view(key) else { return .None }
+    .Some(value.encode())
+}
+
+priv fn text_field(object: std.json.Value, key: str) -> str {
+    let .Some(value) = object.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+/// Answers one JSON-RPC message, or `.None` for notifications, which get no reply.
+pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> needs { Tools } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
+    let .Some(request) = move parsed else { return .Some(refuse("null", -32700, "parse error")) }
+    let method: str = text_field(request, "method")
+    let .Some(id) = field(request, "id") else { return .None }
+    if method.is_empty() {
+        return .Some(refuse(id, -32600, "invalid request"))
+    }
+    if method == "initialize" {
+        return .Some(reply(id, "{\"protocolVersion\":${quote(PROTOCOL_VERSION)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${quote(server_name)},\"version\":${quote(server_version)}}}"))
+    }
+    if method == "ping" {
+        return .Some(reply(id, "{}"))
+    }
+    if method == "tools/list" {
+        let out: str = ""
+        for tool in Tools.list() {
+            if !out.is_empty() {
+                out.push(",")
+            }
+            out.push("{\"name\":${quote(tool.name)},\"description\":${quote(tool.description)},\"inputSchema\":${tool.input_schema}}")
+        }
+        return .Some(reply(id, "{\"tools\":[$out]}"))
+    }
+    if method == "tools/call" {
+        let .Some(params) = request.get_view("params") else {
+            return .Some(refuse(id, -32602, "missing params"))
+        }
+        let name: str = match params.get_view("name") {
+            .Some(value) => value.as_str() ?? "",
+            .None => "",
+        }
+        let known: bool = false
+        for tool in Tools.list() {
+            if tool.name == name {
+                known = true
+            }
+        }
+        if !known {
+            return .Some(refuse(id, -32602, "unknown tool: $name"))
+        }
+        let arguments: str = match params.get_view("arguments") {
+            .Some(value) => value.encode(),
+            .None => "{}",
+        }
+        let failed: bool = false
+        let text: str = try { Tools.call(name, arguments)? } catch {
+            ToolError { message } => {
+                failed = true
+                message.clone()
+            }
+        }
+        return .Some(reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$failed}"))
+    }
+    .Some(refuse(id, -32601, "method not found: $method"))
+}
+
+/// Reads messages from standard input until it closes, writing each reply on its own line.
+pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut pending)? == 0 {
+            break
+        }
+        loop {
+            let len = pending.len()
+            let end = std.bytes.find_byte(pending.view_of(), 0, len, '\n')
+            if end == len {
+                break
+            }
+            let line: str = std.text.from_utf8_lossy(pending.view_range(0, end)).trim().clone()
+            pending.consume(end + 1)
+            if line.is_empty() {
+                continue
+            }
+            if handle(line, server_name, server_version) is .Some(answer) {
+                std.sys.Stdio.write_out(std.bytes.of_str("$answer\n"))?
+            }
+        }
+        if pending.len() > MAX_LINE {
+            break
+        }
+    }
+}

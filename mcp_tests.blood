@@ -1,0 +1,40 @@
+namespace mcp
+
+priv layer Tools.Echo(): Tools {
+    fn list() -> Vec<Tool> {
+        [Tool { name: "echo", description: "Says it back", input_schema: "{\"type\":\"object\"}" }]
+    }
+    fn call(_name: str, arguments: str) -> str fails { ToolError } {
+        if arguments == "{}" {
+            fail ToolError { message: "nothing to say" }
+        }
+        arguments.clone()
+    }
+}
+
+priv fn ask(line: str) -> str needs { Tools } {
+    handle(line, "test", "1") ?? ""
+}
+
+test "handshake, tool list and tool calls" {
+    provide { Tools.Echo() } {
+        let hello = ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert hello.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":")
+        assert hello.contains("\"name\":\"test\"")
+        assert ask("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}").contains("\"name\":\"echo\"")
+        let said = ask("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"x\":1}}}")
+        assert said.contains("\"isError\":false")
+        assert said.contains("{\\\"x\\\":1}")
+        let failed = ask("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}")
+        assert failed.contains("\"isError\":true")
+    }
+}
+
+test "notifications get no reply and bad messages get errors" {
+    provide { Tools.Echo() } {
+        assert handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "t", "1").is_none()
+        assert ask("not json").contains("-32700")
+        assert ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}").contains("-32601")
+        assert ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"other\"}}").contains("-32602")
+    }
+}
