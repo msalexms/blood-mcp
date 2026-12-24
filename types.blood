@@ -1,0 +1,359 @@
+/// What a server offers and answers with. Fields named `annotations`, `meta` and `icons` are JSON
+/// text and left out when empty: see the MCP schema for what goes in them.
+namespace mcp
+
+/// Who the server is and what it offers. Only what is offered is declared and answered.
+pub struct About {
+    name: str
+    version: str
+    title: str = ""
+    description: str = ""
+    website: str = ""
+    icons: str = ""
+    /// Tells the model how to use the server.
+    instructions: str = ""
+    tools: bool = true
+    resources: bool = false
+    prompts: bool = false
+    completions: bool = false
+    /// Whether `changed` is going to be called, so that clients can subscribe.
+    changes: bool = false
+    /// How many items a list answers at a time. 0 sends them all.
+    page_size: u64 = 0
+    /// For how long clients may reuse a list or a resource.
+    ttl_ms: u64 = 0
+}
+
+pub struct Tool {
+    /// Unique, of 1 to 128 letters, digits, `_`, `-` and `.`.
+    name: str
+    description: str
+    /// A JSON Schema object for the arguments, as text. One that isn't a JSON object is sent as
+    /// `{"type":"object"}`, so that a slip in one tool doesn't hide the others.
+    input_schema: str
+    title: str = ""
+    /// A JSON Schema for `Answer.structured`, which then has to follow it.
+    output_schema: str = ""
+    /// Hints such as `{"readOnlyHint":true}`.
+    annotations: str = ""
+    icons: str = ""
+    meta: str = ""
+}
+
+/// Something with a URI that the client can read.
+pub struct Resource {
+    uri: str
+    name: str
+    title: str = ""
+    description: str = ""
+    mime_type: str = ""
+    /// In bytes, before any encoding.
+    size: Option<u64> = .None
+    annotations: str = ""
+    icons: str = ""
+    meta: str = ""
+}
+
+/// A family of resources: `uri_template` is an RFC 6570 template such as `file:///{path}`.
+pub struct Template {
+    uri_template: str
+    name: str
+    title: str = ""
+    description: str = ""
+    mime_type: str = ""
+    annotations: str = ""
+    icons: str = ""
+    meta: str = ""
+}
+
+pub enum Body {
+    Text { text: str },
+    /// Base64, as `blob` makes it.
+    Blob { data: str },
+}
+
+/// A resource, or a part of one, with what is in it.
+pub struct Contents {
+    uri: str
+    body: Body
+    mime_type: str = ""
+    meta: str = ""
+}
+
+pub struct PromptArgument {
+    name: str
+    title: str = ""
+    description: str = ""
+    required: bool = false
+}
+
+pub struct Prompt {
+    name: str
+    title: str = ""
+    description: str = ""
+    arguments: Vec<PromptArgument> = []
+    icons: str = ""
+    meta: str = ""
+}
+
+pub enum Part {
+    Text { text: str },
+    /// `data` is base64, as `image` makes it.
+    Image { data: str, mime_type: str },
+    Audio { data: str, mime_type: str },
+    Link { resource: Resource },
+    Embedded { contents: Contents },
+}
+
+/// One piece of an answer or of a prompt.
+pub struct Content {
+    part: Part
+    /// `audience`, `priority` and `lastModified`.
+    annotations: str = ""
+    meta: str = ""
+}
+
+pub enum Role { User, Assistant }
+
+pub struct Message {
+    role: Role
+    content: Content
+}
+
+/// What a tool gives back.
+pub struct Answer {
+    content: Vec<Content>
+    /// JSON text of the result as data, or empty. It is repeated as text when `content` is empty,
+    /// for clients that don't know about it.
+    structured: str = ""
+}
+
+pub struct PromptAnswer {
+    messages: Vec<Message>
+    description: str = ""
+}
+
+/// What comes with a request besides its name or URI.
+pub struct Ask {
+    /// A JSON object, `{}` when there are none.
+    arguments: str
+    /// What the client answered to an earlier `InputNeeded`: a JSON object with the same keys.
+    responses: str
+    /// The `state` of that `InputNeeded`, or empty. It comes from the client, which could have
+    /// changed it: sign it if anything depends on it.
+    state: str
+    /// The client's capabilities, as a JSON object.
+    capabilities: str
+    /// What `progress` needs. Empty when the client doesn't want to hear about it.
+    progress_token: str
+}
+
+/// A tool that failed: the message is shown to the model, which may try again.
+@derive(std.Show)
+pub struct ToolError {
+    message: str
+}
+
+/// The request is wrong: there is no such resource, or an argument is no good.
+@derive(std.Show)
+pub struct Refused {
+    message: str
+}
+
+/// The request was fine and the server couldn't do it.
+@derive(std.Show)
+pub struct Broken {
+    message: str
+}
+
+/// The client has to answer something and ask again. `requests` is a JSON object of
+/// `elicitation/create`, `sampling/createMessage` or `roots/list` requests under keys of your
+/// choice, and `state` anything you want back. One of the two can be empty.
+///
+/// Needs a client that speaks 2026-07-28 and declares the capability; others get an error.
+@derive(std.Show)
+pub struct InputNeeded {
+    requests: str
+    state: str
+}
+
+pub struct Header {
+    name: str
+    value: str
+}
+
+pub fn text(words: str) -> Content {
+    Content { part: Part.Text { text: words.clone() } }
+}
+
+pub fn image(bytes: [u8], mime_type: str) -> Content {
+    Content { part: Part.Image { data: std.enc.base64_str(bytes, std.enc.Base64.Standard), mime_type: mime_type.clone() } }
+}
+
+pub fn audio(bytes: [u8], mime_type: str) -> Content {
+    Content { part: Part.Audio { data: std.enc.base64_str(bytes, std.enc.Base64.Standard), mime_type: mime_type.clone() } }
+}
+
+pub fn blob(bytes: [u8]) -> Body {
+    Body.Blob { data: std.enc.base64_str(bytes, std.enc.Base64.Standard) }
+}
+
+fn quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+fn parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { _ => .None }
+}
+
+/// Adds a member to the inside of a JSON object.
+fn member(mut out: str, key: str, json: str) {
+    if !out.is_empty() {
+        out.push(",")
+    }
+    out.push("${quote(key)}:$json")
+}
+
+/// Adds a string member unless it is empty.
+fn words(mut out: str, key: str, value: str) {
+    if !value.is_empty() {
+        member(mut out, key, quote(value))
+    }
+}
+
+/// Adds JSON written by the user of the library, on one line. Nothing if it is empty or broken.
+fn raw(mut out: str, key: str, json: str) {
+    if json.is_empty() {
+        return
+    }
+    if parse_json(json) is .Some(value) {
+        member(mut out, key, value.encode())
+    }
+}
+
+/// `schema` on one line, since a message can't contain line breaks.
+fn schema_json(schema: str) -> str {
+    let parsed = parse_json(schema)
+    let .Some(value) = move parsed else { return "{\"type\":\"object\"}" }
+    if value.is_object() { value.encode() } else { "{\"type\":\"object\"}" }
+}
+
+fn tool_json(tool: Tool) -> str {
+    let out: str = ""
+    member(mut out, "name", quote(tool.name))
+    words(mut out, "title", tool.title)
+    member(mut out, "description", quote(tool.description))
+    member(mut out, "inputSchema", schema_json(tool.input_schema))
+    raw(mut out, "outputSchema", tool.output_schema)
+    raw(mut out, "annotations", tool.annotations)
+    raw(mut out, "icons", tool.icons)
+    raw(mut out, "_meta", tool.meta)
+    "{$out}"
+}
+
+priv fn resource_members(mut out: str, r: Resource) {
+    member(mut out, "uri", quote(r.uri))
+    member(mut out, "name", quote(r.name))
+    words(mut out, "title", r.title)
+    words(mut out, "description", r.description)
+    words(mut out, "mimeType", r.mime_type)
+    if r.size is .Some(size) {
+        member(mut out, "size", "$size")
+    }
+    raw(mut out, "icons", r.icons)
+}
+
+fn resource_json(r: Resource) -> str {
+    let out: str = ""
+    resource_members(mut out, r)
+    raw(mut out, "annotations", r.annotations)
+    raw(mut out, "_meta", r.meta)
+    "{$out}"
+}
+
+fn template_json(t: Template) -> str {
+    let out: str = ""
+    member(mut out, "uriTemplate", quote(t.uri_template))
+    member(mut out, "name", quote(t.name))
+    words(mut out, "title", t.title)
+    words(mut out, "description", t.description)
+    words(mut out, "mimeType", t.mime_type)
+    raw(mut out, "icons", t.icons)
+    raw(mut out, "annotations", t.annotations)
+    raw(mut out, "_meta", t.meta)
+    "{$out}"
+}
+
+fn contents_json(c: Contents) -> str {
+    let out: str = ""
+    member(mut out, "uri", quote(c.uri))
+    words(mut out, "mimeType", c.mime_type)
+    match c.body {
+        .Text { text } => member(mut out, "text", quote(text)),
+        .Blob { data } => member(mut out, "blob", quote(data)),
+    }
+    raw(mut out, "_meta", c.meta)
+    "{$out}"
+}
+
+fn prompt_json(p: Prompt) -> str {
+    let out: str = ""
+    member(mut out, "name", quote(p.name))
+    words(mut out, "title", p.title)
+    words(mut out, "description", p.description)
+    if p.arguments.len() > 0 {
+        let list: str = ""
+        for a in p.arguments {
+            let one: str = ""
+            member(mut one, "name", quote(a.name))
+            words(mut one, "title", a.title)
+            words(mut one, "description", a.description)
+            member(mut one, "required", if a.required { "true" } else { "false" })
+            list.push(if list.is_empty() { "" } else { "," })
+            list.push("{$one}")
+        }
+        member(mut out, "arguments", "[$list]")
+    }
+    raw(mut out, "icons", p.icons)
+    raw(mut out, "_meta", p.meta)
+    "{$out}"
+}
+
+fn content_json(c: Content) -> str {
+    let out: str = ""
+    let annotations: str = c.annotations.clone()
+    let meta: str = c.meta.clone()
+    match c.part {
+        .Text { text } => {
+            member(mut out, "type", "\"text\"")
+            member(mut out, "text", quote(text))
+        }
+        .Image { data, mime_type } => {
+            member(mut out, "type", "\"image\"")
+            member(mut out, "data", quote(data))
+            member(mut out, "mimeType", quote(mime_type))
+        }
+        .Audio { data, mime_type } => {
+            member(mut out, "type", "\"audio\"")
+            member(mut out, "data", quote(data))
+            member(mut out, "mimeType", quote(mime_type))
+        }
+        .Link { resource } => {
+            member(mut out, "type", "\"resource_link\"")
+            resource_members(mut out, resource)
+            if annotations.is_empty() {
+                annotations = resource.annotations.clone()
+            }
+            if meta.is_empty() {
+                meta = resource.meta.clone()
+            }
+        }
+        .Embedded { contents } => {
+            member(mut out, "type", "\"resource\"")
+            member(mut out, "resource", contents_json(contents))
+        }
+    }
+    raw(mut out, "annotations", annotations)
+    raw(mut out, "_meta", meta)
+    "{$out}"
+}

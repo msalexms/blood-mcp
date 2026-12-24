@@ -1,0 +1,281 @@
+/// The Streamable HTTP transport, without the sockets: give it the request your HTTP server read
+/// and send back what it says.
+namespace mcp
+
+pub struct HttpRequest {
+    method: str
+    headers: Vec<Header>
+    body: str
+}
+
+pub struct HttpReply {
+    status: u64
+    /// Without `Content-Length`, `Date` or `Connection`, which are your HTTP server's.
+    headers: Vec<Header>
+    body: str
+    /// Set when the client subscribed to changes. Leave the connection open after `body`, send
+    /// `sse_event(notification(listener, change))` for each change and a line with just `:` now
+    /// and then, and finish with `sse_event(goodbye(listener))`.
+    listener: Option<Listener>
+}
+
+const HEADER_MISMATCH: i64 = -32020
+
+/// One message as a server-sent event.
+pub fn sse_event(message: str) -> str {
+    "event: message\ndata: $message\n\n"
+}
+
+/// The value of header `name`, those repeated joined with commas, or `.None`.
+fn header_of(request: HttpRequest, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for one in request.headers {
+        if std.text.ascii_lower_str(one.name.clone()) == name {
+            found = match found {
+                .Some(before) => .Some("$before, ${one.value.trim()}"),
+                .None => .Some(one.value.trim().clone()),
+            }
+        }
+    }
+    found
+}
+
+priv fn plain(status: u64, body: str) -> HttpReply {
+    let headers: Vec<Header> = []
+    if !body.is_empty() {
+        headers.push(Header { name: "Content-Type", value: "application/json" })
+    }
+    HttpReply { status: status, headers: headers, body: body.clone(), listener: .None }
+}
+
+/// A header that may be written as `=?base64?...?=`, decoded, or `.None` if it is broken.
+fn decoded(value: str) -> Option<str> {
+    if value.starts_with("=?base64?") && value.ends_with("?=") && value.len() >= 11 {
+        let inside: str = value[9..value.len() - 2].clone()
+        let bytes: Option<Vec<u8>> = try {
+            .Some(std.enc.base64_decode_vec(std.bytes.of_str(inside), std.enc.Base64.Standard)?)
+        } catch { _ => .None }
+        let .Some(good) = move bytes else { return .None }
+        return try { .Some(std.text.from_utf8(good)?.clone()) } catch { _ => .None }
+    }
+    for b in std.bytes.of_str(value) {
+        if (b < 32 && b != 9) || b > 126 {
+            return .None
+        }
+    }
+    .Some(value.clone())
+}
+
+/// Whether header text `given` says the same as the JSON `value`: numbers are compared as such.
+priv fn same(given: str, value: std.json.Value) -> bool {
+    if value.as_str() is .Some(expected) {
+        return given == expected
+    }
+    let expected = value.encode()
+    if given == expected {
+        return true
+    }
+    if value.as_i64().is_none() && value.as_u64().is_none() {
+        return false
+    }
+    // 42.0 is 42.
+    let dot: u64 = given.find(".") ?? given.len()
+    let whole: str = given[0..dot].clone()
+    if dot + 1 == given.len() {
+        return false
+    }
+    for i in dot + 1..given.len() {
+        if given.byte(i) != '0' {
+            return false
+        }
+    }
+    whole == expected
+}
+
+/// Checks the `Mcp-Param-*` headers that `schema` asks for with `x-mcp-header`. Empty if they
+/// are fine.
+priv fn params_wrong(request: HttpRequest, schema: std.json.Value, arguments: Option<std.json.Value>) -> str {
+    let .Some(properties) = schema.get_view("properties") else { return "" }
+    let std.json.Value.Object { keys, values } = properties else { return "" }
+    for i in 0..keys.len() {
+        let property = values.get(i)
+        let given: Option<std.json.Value> = match arguments {
+            .Some(all) => match all.get_view(keys.get(i)) {
+                .Some(value) => if value.is_null() { .None } else { .Some(value.to_owned()) },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let mark = string_in(property, "x-mcp-header")
+        if !mark.is_empty() {
+            let name: str = "mcp-param-${std.text.ascii_lower_str(mark.clone())}"
+            let sent = header_of(request, name)
+            if given is .Some(value) {
+                let .Some(coded) = sent else { return "$name header is missing" }
+                let .Some(clear) = decoded(coded) else { return "$name header has invalid characters" }
+                if !same(clear, value) {
+                    return "$name header does not match the body"
+                }
+            } else if sent.is_some() {
+                return "$name header has no value in the body"
+            }
+        }
+        let inner = params_wrong(request, property, given)
+        if !inner.is_empty() {
+            return inner
+        }
+    }
+    ""
+}
+
+/// What is wrong with the headers of a request of 2026-07-28, or empty.
+priv fn headers_wrong(request: HttpRequest, message: std.json.Value) -> str needs { Toolbox } {
+    let nothing: std.json.Value = std.json.object().finish()
+    let params = message.get_view("params") ?? nothing
+    let meta = params.get_view("_meta") ?? nothing
+    let .Some(version) = header_of(request, "mcp-protocol-version") else {
+        return "MCP-Protocol-Version header is missing"
+    }
+    let stated = string_in(meta, META_VERSION)
+    if version != stated {
+        return "MCP-Protocol-Version header value '$version' does not match body value '$stated'"
+    }
+    if stated != PROTOCOL_VERSION {
+        // Refused later for its version, whose own rules about headers aren't known.
+        return ""
+    }
+    let method = string_in(message, "method")
+    let .Some(named) = header_of(request, "mcp-method") else { return "Mcp-Method header is missing" }
+    if named != method {
+        return "Mcp-Method header value '$named' does not match body value '$method'"
+    }
+    let field: str = if method == "tools/call" || method == "prompts/get" { "name" } else if method == "resources/read" { "uri" } else { "" }
+    if field.is_empty() {
+        return ""
+    }
+    let target = string_in(params, field)
+    let .Some(coded) = header_of(request, "mcp-name") else { return "Mcp-Name header is missing" }
+    let .Some(name) = decoded(coded) else { return "Mcp-Name header has invalid characters" }
+    if name != target {
+        return "Mcp-Name header value '$name' does not match body value '$target'"
+    }
+    if method == "tools/call" {
+        for tool in Toolbox.list() {
+            if tool.name == name {
+                let schema = parse_json(tool.input_schema) ?? std.json.Value.Null
+                let arguments: Option<std.json.Value> = match params.get_view("arguments") {
+                    .Some(value) => .Some(value.to_owned()),
+                    .None => .None,
+                }
+                return params_wrong(request, schema, arguments)
+            }
+        }
+    }
+    ""
+}
+
+priv fn status_of(reply: str, modern: bool) -> u64 {
+    let nothing: std.json.Value = std.json.object().finish()
+    let doc = parse_json(reply) ?? nothing
+    let .Some(error) = doc.get_view("error") else { return 200 }
+    let code: i64 = match error.get_view("code") {
+        .Some(value) => value.as_i64() ?? 0,
+        .None => 0,
+    }
+    if code == PARSE_ERROR || code == INVALID_REQUEST || code == UNSUPPORTED_VERSION || code == MISSING_CAPABILITY {
+        400
+    } else if code == METHOD_NOT_FOUND && modern {
+        404
+    } else {
+        200
+    }
+}
+
+/// Answers a request to the MCP endpoint, with `Session.Kept` as the `Session`.
+///
+/// `origins` are the values of `Origin` to accept, such as `http://localhost:3000`. Any other is
+/// refused, so that a web page can't use a server that listens on this computer; programs that
+/// aren't browsers don't send one. Checking who the client is stays with you, before this.
+///
+/// Clients of 2025-03-26 to 2025-11-25 are served too, without sessions.
+pub fn http_answer(request: HttpRequest, about: About, origins: Vec<str>) -> HttpReply needs { Toolbox, Resources, Prompts, Completions, Session } {
+    if header_of(request, "origin") is .Some(origin) {
+        let allowed: bool = false
+        for one in origins {
+            if one == origin {
+                allowed = true
+            }
+        }
+        if !allowed {
+            return plain(403, "")
+        }
+    }
+    if request.method != "POST" {
+        let out = plain(405, "")
+        out.headers.push(Header { name: "Allow", value: "POST" })
+        return out
+    }
+    let parsed = parse_json(request.body)
+    let .Some(message) = move parsed else { return plain(400, refuse("null", PARSE_ERROR, "parse error")) }
+    let version: str = header_of(request, "mcp-protocol-version") ?? ""
+    let old_version: bool = version.is_empty()
+    for one in ["2025-03-26", "2025-06-18", LEGACY_VERSION] {
+        if version == one {
+            old_version = true
+        }
+    }
+    let nothing: std.json.Value = std.json.object().finish()
+    let params = message.get_view("params") ?? nothing
+    let modern: bool = !(era_of(params) is .Legacy) || !old_version || header_of(request, "mcp-method").is_some()
+    let id: str = match message.get_view("id") {
+        .Some(value) => request_id(value) ?? "null",
+        .None => "null",
+    }
+    let served = About { ..about.clone() }
+    if modern {
+        if message.is_array() {
+            return plain(400, refuse("null", INVALID_REQUEST, "a request has one message"))
+        }
+        if message.get_view("id").is_some() {
+            let wrong = headers_wrong(request, message)
+            if !wrong.is_empty() {
+                return plain(400, refuse(id, HEADER_MISMATCH, "Header mismatch: $wrong"))
+            }
+        }
+    } else {
+        // There is no stream to tell these clients about changes, so it isn't promised.
+        served.changes = false
+    }
+    let given = handle_all(request.body, served)
+    let subscribed: Option<Listener> = .None
+    for one in Session.listeners() {
+        subscribed = .Some(one.clone())
+    }
+    Session.set_listeners([])
+    let early = Session.take()
+    if given.is_none() && subscribed.is_none() {
+        // A notification, or a response, which gets no answer.
+        return plain(202, "")
+    }
+    let last: str = given ?? ""
+    if early.len() == 0 {
+        return plain(status_of(last, modern), last)
+    }
+    let body: str = ""
+    for one in early {
+        body.push(sse_event(one))
+    }
+    if !last.is_empty() {
+        body.push(sse_event(last))
+    }
+    HttpReply {
+        status: 200,
+        headers: [
+            Header { name: "Content-Type", value: "text/event-stream" },
+            Header { name: "Cache-Control", value: "no-cache" },
+            Header { name: "X-Accel-Buffering", value: "no" },
+        ],
+        body: body,
+        listener: subscribed,
+    }
+}

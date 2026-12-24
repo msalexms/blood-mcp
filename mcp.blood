@@ -1,6 +1,8 @@
-/// The server side of the Model Context Protocol (MCP) for tools, over newline-delimited
-/// JSON-RPC 2.0. Provide the `Tools` service with a layer and call `serve`, or feed `handle` one
-/// message at a time over your own transport.
+/// The server side of the Model Context Protocol (MCP) over newline-delimited JSON-RPC 2.0.
+///
+/// For tools that answer with text, provide `Tools` and call `serve`. For everything else, provide
+/// `Toolbox`, `Resources`, `Prompts`, `Completions` and `Session` and call `serve_all`. `handle`,
+/// `handle_all` and `http_answer` answer one message at a time for your own transport.
 namespace mcp
 
 /// The newest revision spoken. Each of its requests carries its own version and nothing is
@@ -11,51 +13,104 @@ pub const PROTOCOL_VERSION: str = "2026-07-28"
 pub const LEGACY_VERSION: str = "2025-11-25"
 
 /// Largest message accepted.
-priv const MAX_LINE: u64 = 4194304
+const MAX_LINE: u64 = 4194304
 
-pub struct Tool {
-    name: str
-    description: str
-    /// A JSON Schema object for the arguments, as text. One that isn't a JSON object is sent as
-    /// `{"type":"object"}`, so that a slip in one tool doesn't hide the others.
-    input_schema: str
-}
-
-/// A tool that failed: the message is shown to the model, which may try again.
-@derive(std.Show)
-pub struct ToolError {
-    message: str
-}
-
+/// The tools of a server whose answers are plain text. For the rest of what a tool can do, see
+/// `Toolbox`.
 pub service Tools {
-    /// The same tools in the same order every time, so that clients can cache the list. Names are
-    /// unique, of 1 to 128 letters, digits, `_`, `-` and `.`.
+    /// The same tools in the same order every time, so that clients can cache the list.
     fn list() -> Vec<Tool>;
     /// Runs `name` with the `arguments` object of the request, as JSON text (`{}` when absent).
     fn call(name: str, arguments: str) -> str fails { ToolError };
 }
 
-priv fn quote(text: str) -> str {
-    std.json.encode(text)
+/// Tools that answer with images, data or files, report progress or ask the client for input.
+pub service Toolbox {
+    /// The same tools in the same order every time, so that clients can cache the list.
+    fn list() -> Vec<Tool>;
+    /// Runs `name`, which is one of `list`.
+    fn call(name: str, ask: Ask) -> Answer fails { ToolError, InputNeeded };
 }
 
-priv fn reply(id: str, result: str) -> str {
+pub service Resources {
+    fn list() -> Vec<Resource>;
+    fn templates() -> Vec<Template>;
+    /// The contents of `uri`, which can be one that isn't listed. It comes from the client: check
+    /// it, and don't let `..` out of the folder you serve.
+    fn read(uri: str, ask: Ask) -> Vec<Contents> fails { Refused, Broken, InputNeeded };
+}
+
+pub service Prompts {
+    fn list() -> Vec<Prompt>;
+    /// Fills in `name`, which is one of `list`, with all its required arguments present.
+    fn get(name: str, ask: Ask) -> PromptAnswer fails { Refused, Broken, InputNeeded };
+}
+
+/// What an argument being completed belongs to.
+pub enum Target {
+    Prompt { name: str },
+    /// A URI or a URI template.
+    Resource { uri: str },
+}
+
+pub service Completions {
+    /// Values for `argument` that go with the `value` typed so far, best first. `known` is a JSON
+    /// object with the arguments already filled in. The client gets the first 100.
+    fn complete(target: Target, argument: str, value: str, known: str) -> Vec<str> fails { Refused };
+}
+
+/// Answers with what `Tools` says.
+pub layer Toolbox.Simple(): Toolbox needs { Tools } {
+    fn list() -> Vec<Tool> { Tools.list() }
+    fn call(name: str, ask: Ask) -> Answer fails { ToolError, InputNeeded } {
+        Answer { content: [text(Tools.call(name, ask.arguments)?)] }
+    }
+}
+
+pub layer Toolbox.None(): Toolbox {
+    fn list() -> Vec<Tool> { [] }
+    fn call(_name: str, _ask: Ask) -> Answer fails { ToolError, InputNeeded } { fail ToolError { message: "no tools" } }
+}
+
+pub layer Resources.None(): Resources {
+    fn list() -> Vec<Resource> { [] }
+    fn templates() -> Vec<Template> { [] }
+    fn read(_uri: str, _ask: Ask) -> Vec<Contents> fails { Refused, Broken, InputNeeded } { fail Refused { message: "no resources" } }
+}
+
+pub layer Prompts.None(): Prompts {
+    fn list() -> Vec<Prompt> { [] }
+    fn get(_name: str, _ask: Ask) -> PromptAnswer fails { Refused, Broken, InputNeeded } { fail Refused { message: "no prompts" } }
+}
+
+pub layer Completions.None(): Completions {
+    fn complete(_target: Target, _argument: str, _value: str, _known: str) -> Vec<str> fails { Refused } { [] }
+}
+
+fn reply(id: str, result: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
 }
 
-priv fn refuse(id: str, code: i64, message: str) -> str {
+fn refuse(id: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}}}"
 }
 
-priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
-priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
-priv const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
 
-priv const PARSE_ERROR: i64 = -32700
-priv const INVALID_REQUEST: i64 = -32600
-priv const METHOD_NOT_FOUND: i64 = -32601
-priv const INVALID_PARAMS: i64 = -32602
-priv const UNSUPPORTED_VERSION: i64 = -32022
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const INTERNAL_ERROR: i64 = -32603
+const MISSING_CAPABILITY: i64 = -32021
+const UNSUPPORTED_VERSION: i64 = -32022
+/// "Resource not found" before 2026-07-28.
+const OLD_NOT_FOUND: i64 = -32002
+
+/// Most values a completion may have.
+priv const MAX_VALUES: u64 = 100
 
 /// The revision answered to a client that opens with `initialize` asking for `wanted`: the same
 /// one if it is spoken, or the newest with a handshake.
@@ -69,7 +124,7 @@ priv fn negotiated(wanted: str) -> str {
 }
 
 /// How a request asks to be served.
-priv enum Era {
+enum Era {
     /// No version in it: the client uses, or is about to use, the handshake.
     Legacy,
     Modern,
@@ -77,7 +132,7 @@ priv enum Era {
     Bad { code: i64, message: str, data: str },
 }
 
-priv fn era_of(params: std.json.Value) -> Era {
+fn era_of(params: std.json.Value) -> Era {
     let .Some(meta) = params.get_view("_meta") else { return .Legacy }
     let version = meta.get_view(META_VERSION)
     let capabilities = meta.get_view(META_CAPABILITIES)
@@ -116,23 +171,25 @@ priv fn request_id(value: std.json.Value) -> Option<str> {
     }
 }
 
-/// `schema` on one line, since a message can't contain line breaks.
-priv fn schema_json(schema: str) -> str {
-    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(schema)?) } catch { _ => .None }
-    let .Some(value) = move parsed else { return "{\"type\":\"object\"}" }
-    if value.is_object() { value.encode() } else { "{\"type\":\"object\"}" }
+/// Answers one JSON-RPC message with the tools of `Tools`, or `.None` for what gets no reply:
+/// notifications and responses. It keeps nothing between calls.
+pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> needs { Tools } {
+    provide { Toolbox.Simple(), Resources.None(), Prompts.None(), Completions.None(), Session.None() } {
+        handle_all(line, About { name: server_name.clone(), version: server_version.clone() })
+    }
 }
 
-/// Answers one JSON-RPC message, or `.None` for what gets no reply: notifications and responses.
+/// Answers one JSON-RPC message, or `.None` for what gets no reply.
 ///
 /// Speaks MCP 2026-07-28, where each request brings its version in `_meta`, and the revisions
-/// with an `initialize` handshake from 2024-11-05 to 2025-11-25. It keeps nothing between calls.
-/// A JSON array is a batch, which the 2024-11-05 and 2025-03-26 revisions allow.
-pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> needs { Tools } {
-    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
+/// with an `initialize` handshake from 2024-11-05 to 2025-11-25. All it keeps between calls is
+/// in `Session`: who is waiting for changes. A JSON array is a batch, which the 2024-11-05 and
+/// 2025-03-26 revisions allow.
+pub fn handle_all(line: str, about: About) -> Option<str> needs { Toolbox, Resources, Prompts, Completions, Session } {
+    let parsed = parse_json(line)
     let .Some(message) = move parsed else { return .Some(refuse("null", PARSE_ERROR, "parse error")) }
     if !message.is_array() {
-        return answer(message, server_name, server_version)
+        return answer(message, about)
     }
     if message.len() == 0 {
         return .Some(refuse("null", INVALID_REQUEST, "empty batch"))
@@ -140,7 +197,7 @@ pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> n
     let out: str = ""
     for i in 0..message.len() {
         let .Some(item) = message.at_view(i) else { break }
-        if answer(item, server_name, server_version) is .Some(one) {
+        if answer(item, about) is .Some(one) {
             out.push(if out.is_empty() { "" } else { "," })
             out.push(one)
         }
@@ -148,7 +205,460 @@ pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> n
     if out.is_empty() { .None } else { .Some("[$out]") }
 }
 
-priv fn answer(request: std.json.Value, server_name: str, server_version: str) -> Option<str> needs { Tools } {
+/// The string member `key` of `from`, or an empty one.
+fn string_in(from: std.json.Value, key: str) -> str {
+    match from.get_view(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn implementation(about: About) -> str {
+    let out: str = ""
+    member(mut out, "name", quote(about.name))
+    words(mut out, "title", about.title)
+    member(mut out, "version", quote(about.version))
+    words(mut out, "description", about.description)
+    words(mut out, "websiteUrl", about.website)
+    raw(mut out, "icons", about.icons)
+    "{$out}"
+}
+
+priv fn capabilities(about: About) -> str {
+    let out: str = ""
+    let changes: str = if about.changes { "\"listChanged\":true" } else { "" }
+    if about.tools {
+        member(mut out, "tools", "{$changes}")
+    }
+    if about.resources {
+        member(mut out, "resources", if about.changes { "{\"subscribe\":true,$changes}" } else { "{}" })
+    }
+    if about.prompts {
+        member(mut out, "prompts", "{$changes}")
+    }
+    if about.completions {
+        member(mut out, "completions", "{}")
+    }
+    "{$out}"
+}
+
+/// The items of one page as `"key":[...]`, with the cursor of the next one if there is one, or
+/// `.None` when the cursor isn't one we gave out.
+priv fn page(key: str, items: Vec<str>, params: std.json.Value, size: u64) -> Option<str> {
+    let start: u64 = 0
+    if params.get_view("cursor") is .Some(cursor) {
+        if !cursor.is_null() {
+            let given: str = cursor.as_str() ?? ""
+            start = std.num.parse_u64(given) ?? 0
+            if size == 0 || start == 0 || start % size != 0 || start >= items.len() || given != "$start" {
+                return .None
+            }
+        }
+    }
+    let end: u64 = if size == 0 || items.len() - start <= size { items.len() } else { start + size }
+    let list: str = ""
+    for i in start..end {
+        list.push(if list.is_empty() { "" } else { "," })
+        list.push(items[i])
+    }
+    let out: str = ""
+    member(mut out, key, "[$list]")
+    if end < items.len() {
+        member(mut out, "nextCursor", quote("$end"))
+    }
+    .Some(out)
+}
+
+/// The object member `key` of `params` as JSON, `{}` when absent, or `.None` when it is
+/// something else.
+priv fn object_in(params: std.json.Value, key: str) -> Option<str> {
+    match params.get_view(key) {
+        .Some(value) => if value.is_object() { .Some(value.encode()) } else { .None },
+        .None => .Some("{}"),
+    }
+}
+
+/// What a request brings, or why it is no good.
+priv fn ask_of(params: std.json.Value) -> Ask fails { Refused } {
+    let .Some(arguments) = object_in(params, "arguments") else {
+        fail Refused { message: "arguments must be an object" }
+    }
+    let .Some(responses) = object_in(params, "inputResponses") else {
+        fail Refused { message: "inputResponses must be an object" }
+    }
+    if params.get_view("requestState") is .Some(state) {
+        if !state.is_str() {
+            fail Refused { message: "requestState must be a string" }
+        }
+    }
+    let token: str = ""
+    let declared: str = "{}"
+    if params.get_view("_meta") is .Some(meta) {
+        if meta.get_view("progressToken") is .Some(value) {
+            token = request_id(value) ?? ""
+        }
+        declared = object_in(meta, META_CAPABILITIES) ?? "{}"
+    }
+    Ask {
+        arguments: arguments.clone(),
+        responses: responses.clone(),
+        state: string_in(params, "requestState"),
+        capabilities: declared,
+        progress_token: token,
+    }
+}
+
+/// The capabilities that `requests` needs and the client lacks, as the inside of a JSON object,
+/// or `.None` if `requests` isn't what the protocol allows.
+priv fn missing(requests: std.json.Value, declared: std.json.Value) -> Option<str> {
+    let std.json.Value.Object { keys, values } = requests else { return .None }
+    let lacks_form: bool = false
+    let lacks_url: bool = false
+    let lacks_sampling: bool = false
+    let lacks_roots: bool = false
+    for i in 0..keys.len() {
+        let one = values.get(i)
+        let method = string_in(one, "method")
+        if method == "elicitation/create" {
+            let by_url: bool = match one.get_view("params") {
+                .Some(params) => string_in(params, "mode") == "url",
+                .None => return .None,
+            }
+            match declared.get_view("elicitation") {
+                .Some(how) => {
+                    if by_url {
+                        lacks_url = lacks_url || how.get_view("url").is_none()
+                    } else {
+                        // An empty object means forms, as it did before there was a choice.
+                        lacks_form = lacks_form || (how.get_view("form").is_none() && how.get_view("url").is_some())
+                    }
+                }
+                .None => {
+                    lacks_url = lacks_url || by_url
+                    lacks_form = lacks_form || !by_url
+                }
+            }
+        } else if method == "sampling/createMessage" {
+            lacks_sampling = declared.get_view("sampling").is_none()
+        } else if method == "roots/list" {
+            lacks_roots = declared.get_view("roots").is_none()
+        } else {
+            return .None
+        }
+    }
+    let out: str = ""
+    if lacks_form || lacks_url {
+        let how: str = ""
+        if lacks_form {
+            member(mut how, "form", "{}")
+        }
+        if lacks_url {
+            member(mut how, "url", "{}")
+        }
+        member(mut out, "elicitation", "{$how}")
+    }
+    if lacks_sampling {
+        member(mut out, "sampling", "{}")
+    }
+    if lacks_roots {
+        member(mut out, "roots", "{}")
+    }
+    .Some(out)
+}
+
+/// The reply that asks the client for more, or the error when it can't be asked.
+priv fn input_reply(id: str, requests: str, state: str, declared: str, modern: bool, tail: str) -> str {
+    if !modern {
+        return refuse(id, INTERNAL_ERROR, "this needs input from the client, which takes MCP $PROTOCOL_VERSION")
+    }
+    let out: str = ""
+    if !requests.is_empty() {
+        let .Some(list) = parse_json(requests) else {
+            return refuse(id, INTERNAL_ERROR, "the server asked for input with broken JSON")
+        }
+        let nothing: std.json.Value = std.json.object().finish()
+        let .Some(lacks) = missing(list, parse_json(declared) ?? nothing) else {
+            return refuse(id, INTERNAL_ERROR, "the server asked for input the protocol doesn't allow")
+        }
+        if !lacks.is_empty() {
+            return refuse_with(id, MISSING_CAPABILITY, "Missing required client capability", "{\"requiredCapabilities\":{$lacks}}")
+        }
+        member(mut out, "inputRequests", list.encode())
+    }
+    words(mut out, "requestState", state)
+    if out.is_empty() {
+        return refuse(id, INTERNAL_ERROR, "the server asked for input without saying which")
+    }
+    reply(id, "{$out,\"resultType\":\"input_required\"$tail}")
+}
+
+fn refuse_with(id: str, code: i64, message: str, data: str) -> str {
+    let extra: str = if data.is_empty() { "" } else { ",\"data\":$data" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}$extra}}"
+}
+
+priv fn call_tool(id: str, params: std.json.Value, modern: bool, tail: str) -> str needs { Toolbox } {
+    let name = string_in(params, "name")
+    let known: bool = false
+    for tool in Toolbox.list() {
+        if tool.name == name {
+            known = true
+        }
+    }
+    if !known {
+        return refuse(id, INVALID_PARAMS, "Unknown tool: $name")
+    }
+    let ask = try { ask_of(params)? } catch {
+        Refused { message } => return refuse(id, INVALID_PARAMS, message)
+    }
+    let failed: bool = false
+    let given: Answer = try { Toolbox.call(name, ask)? } catch {
+        ToolError { message } => {
+            failed = true
+            Answer { content: [text(message)] }
+        }
+        InputNeeded { requests, state } => return input_reply(id, requests, state, ask.capabilities, modern, tail)
+    }
+    let structured: str = ""
+    raw(mut structured, "structuredContent", given.structured)
+    let content: str = ""
+    for one in given.content {
+        content.push(if content.is_empty() { "" } else { "," })
+        content.push(content_json(one))
+    }
+    if content.is_empty() && !structured.is_empty() {
+        content.push(content_json(text(given.structured)))
+    }
+    if !structured.is_empty() {
+        structured = ",$structured"
+    }
+    let done: str = if modern { ",\"resultType\":\"complete\"" } else { "" }
+    reply(id, "{\"content\":[$content]$structured,\"isError\":$failed$done$tail}")
+}
+
+priv fn read_resource(id: str, params: std.json.Value, about: About, modern: bool, tail: str) -> str needs { Resources } {
+    let uri = string_in(params, "uri")
+    if uri.is_empty() {
+        return refuse(id, INVALID_PARAMS, "missing uri")
+    }
+    let not_found: i64 = if modern { INVALID_PARAMS } else { OLD_NOT_FOUND }
+    let ask = try { ask_of(params)? } catch {
+        Refused { message } => return refuse(id, INVALID_PARAMS, message)
+    }
+    let found: Vec<Contents> = try { Resources.read(uri, ask)? } catch {
+        Refused { message } => return refuse_with(id, not_found, message, "{\"uri\":${quote(uri)}}")
+        Broken { message } => return refuse(id, INTERNAL_ERROR, message)
+        InputNeeded { requests, state } => return input_reply(id, requests, state, ask.capabilities, modern, tail)
+    }
+    if found.len() == 0 {
+        // An empty answer would leave the client guessing.
+        return refuse_with(id, not_found, "Resource not found", "{\"uri\":${quote(uri)}}")
+    }
+    let list: str = ""
+    for one in found {
+        list.push(if list.is_empty() { "" } else { "," })
+        list.push(contents_json(one))
+    }
+    let done: str = if modern { ",\"ttlMs\":${about.ttl_ms},\"cacheScope\":\"private\",\"resultType\":\"complete\"" } else { "" }
+    reply(id, "{\"contents\":[$list]$done$tail}")
+}
+
+priv fn get_prompt(id: str, params: std.json.Value, modern: bool, tail: str) -> str needs { Prompts } {
+    let name = string_in(params, "name")
+    let ask = try { ask_of(params)? } catch {
+        Refused { message } => return refuse(id, INVALID_PARAMS, message)
+    }
+    if params.get_view("arguments") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if !values.get(i).is_str() {
+                return refuse(id, INVALID_PARAMS, "argument ${keys.get(i)} must be a string")
+            }
+        }
+    }
+    let known: bool = false
+    for prompt in Prompts.list() {
+        if prompt.name != name {
+            continue
+        }
+        known = true
+        for argument in prompt.arguments {
+            let given: bool = match params.get_view("arguments") {
+                .Some(all) => all.get_view(argument.name).is_some(),
+                .None => false,
+            }
+            if argument.required && !given {
+                return refuse(id, INVALID_PARAMS, "missing argument: ${argument.name}")
+            }
+        }
+    }
+    if !known {
+        return refuse(id, INVALID_PARAMS, "Unknown prompt: $name")
+    }
+    let filled: PromptAnswer = try { Prompts.get(name, ask)? } catch {
+        Refused { message } => return refuse(id, INVALID_PARAMS, message)
+        Broken { message } => return refuse(id, INTERNAL_ERROR, message)
+        InputNeeded { requests, state } => return input_reply(id, requests, state, ask.capabilities, modern, tail)
+    }
+    let list: str = ""
+    for one in filled.messages {
+        list.push(if list.is_empty() { "" } else { "," })
+        let role: str = match one.role { .User => "user", .Assistant => "assistant" }
+        list.push("{\"role\":\"$role\",\"content\":${content_json(one.content)}}")
+    }
+    let out: str = ""
+    words(mut out, "description", filled.description)
+    member(mut out, "messages", "[$list]")
+    let done: str = if modern { ",\"resultType\":\"complete\"" } else { "" }
+    reply(id, "{$out$done$tail}")
+}
+
+priv fn complete(id: str, params: std.json.Value, about: About, modern: bool, tail: str) -> str needs { Prompts, Completions } {
+    let (Some(reference), Some(argument)) = (params.get_view("ref"), params.get_view("argument")) else {
+        return refuse(id, INVALID_PARAMS, "ref and argument are needed")
+    }
+    let name = string_in(argument, "name")
+    let typed: bool = match argument.get_view("value") {
+        .Some(value) => value.is_str(),
+        .None => false,
+    }
+    if name.is_empty() || !typed {
+        return refuse(id, INVALID_PARAMS, "argument needs a name and a value")
+    }
+    let kind = string_in(reference, "type")
+    let target: Target = if kind == "ref/prompt" {
+        Target.Prompt { name: string_in(reference, "name") }
+    } else if kind == "ref/resource" {
+        Target.Resource { uri: string_in(reference, "uri") }
+    } else {
+        return refuse(id, INVALID_PARAMS, "unknown ref type: $kind")
+    }
+    if about.prompts && kind == "ref/prompt" {
+        let known: bool = false
+        for prompt in Prompts.list() {
+            if prompt.name == string_in(reference, "name") {
+                known = true
+            }
+        }
+        if !known {
+            return refuse(id, INVALID_PARAMS, "Unknown prompt: ${string_in(reference, "name")}")
+        }
+    }
+    let filled: Option<str> = match params.get_view("context") {
+        .Some(context) => object_in(context, "arguments"),
+        .None => .Some("{}"),
+    }
+    let .Some(others) = move filled else {
+        return refuse(id, INVALID_PARAMS, "context.arguments must be an object")
+    }
+    let found: Vec<str> = try { Completions.complete(target, name, string_in(argument, "value"), others)? } catch {
+        Refused { message } => return refuse(id, INVALID_PARAMS, message)
+    }
+    let list: str = ""
+    for i in 0..std.num.min<u64>(found.len(), MAX_VALUES) {
+        list.push(if list.is_empty() { "" } else { "," })
+        list.push(quote(found[i]))
+    }
+    let more: bool = found.len() > MAX_VALUES
+    let done: str = if modern { ",\"resultType\":\"complete\"" } else { "" }
+    reply(id, "{\"completion\":{\"values\":[$list],\"total\":${found.len()},\"hasMore\":$more}$done$tail}")
+}
+
+/// Starts a subscription and says what of it is honoured. The answer comes when it ends.
+priv fn subscribe(id: str, params: std.json.Value, about: About) -> Option<str> needs { Session } {
+    let filter = params.get_view("notifications")
+    let .Some(wanted) = filter else {
+        return .Some(refuse(id, INVALID_PARAMS, "missing notifications"))
+    }
+    if !wanted.is_object() {
+        return .Some(refuse(id, INVALID_PARAMS, "notifications must be an object"))
+    }
+    let who = Listener {
+        id: id.clone(),
+        tools: about.changes && about.tools && is_true(wanted, "toolsListChanged"),
+        prompts: about.changes && about.prompts && is_true(wanted, "promptsListChanged"),
+        resources: about.changes && about.resources && is_true(wanted, "resourcesListChanged"),
+        uris: [],
+    }
+    let agreed: str = ""
+    if who.tools {
+        member(mut agreed, "toolsListChanged", "true")
+    }
+    if who.prompts {
+        member(mut agreed, "promptsListChanged", "true")
+    }
+    if who.resources {
+        member(mut agreed, "resourcesListChanged", "true")
+    }
+    if wanted.get_view("resourceSubscriptions") is .Some(uris) {
+        if !uris.is_array() {
+            return .Some(refuse(id, INVALID_PARAMS, "resourceSubscriptions must be a list"))
+        }
+        if about.changes && about.resources {
+            let list: str = ""
+            for i in 0..uris.len() {
+                let .Some(one) = uris.at_view(i) else { break }
+                let .Some(uri) = one.as_str() else {
+                    return .Some(refuse(id, INVALID_PARAMS, "resourceSubscriptions must be strings"))
+                }
+                list.push(if list.is_empty() { "" } else { "," })
+                list.push(quote(uri))
+                who.uris.push(uri.clone())
+            }
+            member(mut agreed, "resourceSubscriptions", "[$list]")
+        }
+    }
+    // Before it is on the list, so that nothing can get in front.
+    Session.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":$id},\"notifications\":{$agreed}}}")
+    listen(who)
+    .None
+}
+
+priv fn is_true(from: std.json.Value, key: str) -> bool {
+    match from.get_view(key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+/// `resources/subscribe` and `resources/unsubscribe`, for clients that opened with `initialize`.
+priv fn old_subscribe(id: str, uri: str, on: bool) -> str needs { Session } {
+    if uri.is_empty() {
+        return refuse(id, INVALID_PARAMS, "missing uri")
+    }
+    let who = Listener { id: "", tools: false, prompts: false, resources: false, uris: [] }
+    for one in Session.listeners() {
+        if one.id.is_empty() {
+            who = one.clone()
+        }
+    }
+    let kept: Vec<str> = []
+    for one in who.uris {
+        if one != uri {
+            kept.push(one.clone())
+        }
+    }
+    if on {
+        kept.push(uri.clone())
+    }
+    who.uris = kept
+    listen(who)
+    reply(id, "{}")
+}
+
+priv fn notified(method: str, params: std.json.Value) needs { Session } {
+    if method != "notifications/cancelled" {
+        return
+    }
+    // Requests are answered before the next message is read, so only subscriptions are still
+    // open. Anything else is to be ignored.
+    if params.get_view("requestId") is .Some(value) {
+        if request_id(value) is .Some(id) {
+            let _ = forget(id)
+        }
+    }
+}
+
+priv fn answer(request: std.json.Value, about: About) -> Option<str> needs { Toolbox, Resources, Prompts, Completions, Session } {
     if !request.is_object() {
         return .Some(refuse("null", INVALID_REQUEST, "a message is an object"))
     }
@@ -165,110 +675,115 @@ priv fn answer(request: std.json.Value, server_name: str, server_version: str) -
         }
         id = good.clone()
     }
-    let version: str = match request.get_view("jsonrpc") {
-        .Some(value) => value.as_str() ?? "",
-        .None => "",
-    }
-    if version != "2.0" {
+    if string_in(request, "jsonrpc") != "2.0" {
         return .Some(refuse(id, INVALID_REQUEST, "jsonrpc must be \"2.0\""))
     }
-    let method: str = match method_field {
-        .Some(value) => value.as_str() ?? "",
-        .None => "",
-    }
+    let method = string_in(request, "method")
     if method.is_empty() {
         return .Some(refuse(id, INVALID_REQUEST, "method must be a string"))
     }
+    let nothing: std.json.Value = std.json.object().finish()
+    let params = request.get_view("params") ?? nothing
     if id_field.is_none() {
+        notified(method, params)
         return .None
     }
-    let nothing: std.json.Value = std.json.Value.parse("{}") ?? std.json.Value.Null
-    let params = request.get_view("params") ?? nothing
     if !params.is_object() {
         return .Some(refuse(id, INVALID_PARAMS, "params must be an object"))
     }
+    let instructions: str = ""
+    words(mut instructions, "instructions", about.instructions)
+    if !instructions.is_empty() {
+        instructions = ",$instructions"
+    }
     if method == "initialize" {
-        let wanted: str = match params.get_view("protocolVersion") {
-            .Some(value) => value.as_str() ?? "",
-            .None => "",
+        if about.changes {
+            listen(Listener { id: "", tools: about.tools, prompts: about.prompts, resources: about.resources, uris: [] })
         }
-        return .Some(reply(id, "{\"protocolVersion\":${quote(negotiated(wanted))},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${quote(server_name)},\"version\":${quote(server_version)}}}"))
+        let version = negotiated(string_in(params, "protocolVersion"))
+        return .Some(reply(id, "{\"protocolVersion\":${quote(version)},\"capabilities\":${capabilities(about)},\"serverInfo\":${implementation(about)}$instructions}"))
     }
     let modern: bool = match era_of(params) {
         .Legacy => false,
         .Modern => true,
-        .Bad { code, message, data } => {
-            let extra: str = if data.is_empty() { "" } else { ",\"data\":$data" }
-            return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}$extra}}")
-        }
+        .Bad { code, message, data } => return .Some(refuse_with(id, code, message, data)),
     }
     // What the 2026-07-28 revision adds to every result, and to those a client may cache.
     let tail: str = if modern {
-        ",\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":${quote(server_name)},\"version\":${quote(server_version)}}}"
+        ",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${implementation(about)}}"
     } else {
         ""
     }
-    let cache: str = if modern { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }
+    let cached: str = if modern { ",\"ttlMs\":${about.ttl_ms},\"cacheScope\":\"private\",\"resultType\":\"complete\"$tail" } else { "" }
     if method == "server/discover" {
         if !modern {
             return .Some(refuse(id, INVALID_PARAMS, "missing _meta $META_VERSION"))
         }
-        return .Some(reply(id, "{\"supportedVersions\":[${quote(PROTOCOL_VERSION)}],\"capabilities\":{\"tools\":{}}$cache$tail}"))
+        return .Some(reply(id, "{\"supportedVersions\":[${quote(PROTOCOL_VERSION)}],\"capabilities\":${capabilities(about)}$instructions$cached}"))
     }
     if method == "ping" && !modern {
         return .Some(reply(id, "{}"))
     }
-    if method == "tools/list" {
-        if params.get_view("cursor") is .Some(cursor) {
-            if !cursor.is_null() {
-                // The list has one page, so no cursor was ever given out.
-                return .Some(refuse(id, INVALID_PARAMS, "invalid cursor"))
-            }
-        }
-        let out: str = ""
-        for tool in Tools.list() {
-            if !out.is_empty() {
-                out.push(",")
-            }
-            out.push("{\"name\":${quote(tool.name)},\"description\":${quote(tool.description)},\"inputSchema\":${schema_json(tool.input_schema)}}")
-        }
-        return .Some(reply(id, "{\"tools\":[$out]$cache$tail}"))
+    if method == "subscriptions/listen" && modern {
+        return subscribe(id, params, about)
     }
-    if method == "tools/call" {
-        let name: str = match params.get_view("name") {
-            .Some(value) => value.as_str() ?? "",
-            .None => "",
-        }
-        let known: bool = false
-        for tool in Tools.list() {
-            if tool.name == name {
-                known = true
-            }
-        }
-        if !known {
-            return .Some(refuse(id, INVALID_PARAMS, "Unknown tool: $name"))
-        }
-        let arguments: str = "{}"
-        if params.get_view("arguments") is .Some(value) {
-            if !value.is_object() {
-                return .Some(refuse(id, INVALID_PARAMS, "arguments must be an object"))
-            }
-            arguments = value.encode()
-        }
-        let failed: bool = false
-        let text: str = try { Tools.call(name, arguments)? } catch {
-            ToolError { message } => {
-                failed = true
-                message.clone()
-            }
-        }
-        return .Some(reply(id, "{\"content\":[{\"type\":\"text\",\"text\":${quote(text)}}],\"isError\":$failed$tail}"))
+    if (method == "resources/subscribe" || method == "resources/unsubscribe") && !modern && about.resources && about.changes {
+        return .Some(old_subscribe(id, string_in(params, "uri"), method == "resources/subscribe"))
     }
-    .Some(refuse(id, METHOD_NOT_FOUND, "method not found: $method"))
+    if method == "tools/call" && about.tools {
+        return .Some(call_tool(id, params, modern, tail))
+    }
+    if method == "resources/read" && about.resources {
+        return .Some(read_resource(id, params, about, modern, tail))
+    }
+    if method == "prompts/get" && about.prompts {
+        return .Some(get_prompt(id, params, modern, tail))
+    }
+    if method == "completion/complete" && about.completions {
+        return .Some(complete(id, params, about, modern, tail))
+    }
+    let key: str = ""
+    let items: Vec<str> = []
+    if method == "tools/list" && about.tools {
+        key = "tools"
+        for one in Toolbox.list() {
+            items.push(tool_json(one))
+        }
+    } else if method == "resources/list" && about.resources {
+        key = "resources"
+        for one in Resources.list() {
+            items.push(resource_json(one))
+        }
+    } else if method == "resources/templates/list" && about.resources {
+        key = "resourceTemplates"
+        for one in Resources.templates() {
+            items.push(template_json(one))
+        }
+    } else if method == "prompts/list" && about.prompts {
+        key = "prompts"
+        for one in Prompts.list() {
+            items.push(prompt_json(one))
+        }
+    } else {
+        return .Some(refuse(id, METHOD_NOT_FOUND, "method not found: $method"))
+    }
+    let .Some(listed) = page(key, items, params, about.page_size) else {
+        return .Some(refuse(id, INVALID_PARAMS, "invalid cursor"))
+    }
+    .Some(reply(id, "{$listed$cached}"))
 }
 
 /// Reads messages from standard input until it closes, writing each reply on its own line.
+/// The server has the tools of `Tools` and nothing else.
 pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Toolbox.Simple(), Resources.None(), Prompts.None(), Completions.None(), Session.None() } {
+        serve_all(About { name: server_name.clone(), version: server_version.clone() })?
+    }
+}
+
+/// Reads messages from standard input until it closes, writing each reply on its own line. Use
+/// `Session.Stdio` for progress and change notifications to come out.
+pub fn serve_all(about: About) needs { Toolbox, Resources, Prompts, Completions, Session, std.sys.Stdio } fails { std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     loop {
         if std.sys.Stdio.read_in(mut pending)? == 0 {
@@ -285,7 +800,7 @@ pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio
             if line.is_empty() {
                 continue
             }
-            if handle(line, server_name, server_version) is .Some(sent) {
+            if handle_all(line, about) is .Some(sent) {
                 std.sys.Stdio.write_out(std.bytes.of_str("$sent\n"))?
             }
         }
@@ -293,4 +808,5 @@ pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio
             break
         }
     }
+    close_all()
 }

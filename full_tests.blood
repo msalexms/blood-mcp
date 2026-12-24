@@ -1,0 +1,359 @@
+/// Resources, prompts, completions, richer tools, subscriptions and HTTP.
+namespace mcp
+
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{}},\"progressToken\":\"p\"}"
+
+priv fn about() -> About {
+    About { name: "full", version: "2", title: "Full", instructions: "Be nice", resources: true, prompts: true, completions: true, changes: true, ttl_ms: 5000 }
+}
+
+priv layer Toolbox.Rich(): Toolbox needs { Session } {
+    fn list() -> Vec<Tool> {
+        [
+            Tool { name: "draw", description: "", input_schema: "{}", title: "Draw", output_schema: "{\"type\":\"object\"}", annotations: "{\"readOnlyHint\":true}" },
+            Tool { name: "data", description: "", input_schema: "{}" },
+            Tool { name: "ask", description: "", input_schema: "{}" },
+            Tool { name: "sql", description: "", input_schema: "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},\"in\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"x-mcp-header\":\"N\"}}}}}" },
+        ]
+    }
+    fn call(name: str, ask: Ask) -> Answer fails { ToolError, InputNeeded } {
+        if name == "data" {
+            return Answer { content: [], structured: "{ \"a\": 1 }" }
+        }
+        if name == "ask" {
+            if ask.responses != "{}" {
+                return Answer { content: [text("${ask.state}${ask.responses}")] }
+            }
+            if ask.arguments.contains("sample") {
+                fail InputNeeded { requests: "{\"k\":{\"method\":\"sampling/createMessage\",\"params\":{}}}", state: "" }
+            }
+            if ask.arguments.contains("url") {
+                fail InputNeeded { requests: "{\"k\":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\"}}}", state: "" }
+            }
+            if ask.arguments.contains("bad") {
+                fail InputNeeded { requests: "{\"k\":{\"method\":\"tools/list\"}}", state: "" }
+            }
+            if ask.arguments.contains("empty") {
+                fail InputNeeded { requests: "", state: "" }
+            }
+            fail InputNeeded { requests: "{\"k\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"?\"}}}", state: "s1" }
+        }
+        progress(ask, 1, .Some(2), "half")
+        progress(ask, 2, .Some(2), "")
+        Answer {
+            content: [
+                Content { part: Part.Text { text: "hi" }, annotations: "{\"priority\":1}" },
+                image([1, 2, 3], "image/png"),
+                audio([255], "audio/wav"),
+                Content { part: Part.Link { resource: Resource { uri: "file:///a", name: "a", size: .Some(3) } } },
+                Content { part: Part.Embedded { contents: Contents { uri: "file:///b", body: blob([0]) } } },
+            ],
+        }
+    }
+}
+
+priv layer Resources.Two(): Resources {
+    fn list() -> Vec<Resource> {
+        [
+            Resource { uri: "file:///1", name: "1", mime_type: "text/plain" },
+            Resource { uri: "file:///2", name: "2" },
+            Resource { uri: "file:///3", name: "3" },
+        ]
+    }
+    fn templates() -> Vec<Template> { [Template { uri_template: "file:///{n}", name: "any" }] }
+    fn read(uri: str, _ask: Ask) -> Vec<Contents> fails { Refused, Broken, InputNeeded } {
+        if uri == "file:///1" {
+            return [Contents { uri: uri.clone(), body: Body.Text { text: "one" }, mime_type: "text/plain" }]
+        }
+        if uri == "file:///2" {
+            fail Broken { message: "disk" }
+        }
+        if uri == "file:///3" {
+            return []
+        }
+        fail Refused { message: "Resource not found" }
+    }
+}
+
+priv layer Prompts.One(): Prompts {
+    fn list() -> Vec<Prompt> {
+        [Prompt { name: "review", description: "Looks at code", arguments: [PromptArgument { name: "code", required: true }, PromptArgument { name: "tone" }] }]
+    }
+    fn get(_name: str, ask: Ask) -> PromptAnswer fails { Refused, Broken, InputNeeded } {
+        PromptAnswer { description: "d", messages: [
+            Message { role: Role.User, content: text(ask.arguments) },
+            Message { role: Role.Assistant, content: text("ok") },
+        ] }
+    }
+}
+
+priv layer Completions.Many(): Completions {
+    fn complete(target: Target, argument: str, value: str, known: str) -> Vec<str> fails { Refused } {
+        if argument == "nope" {
+            fail Refused { message: "no such argument" }
+        }
+        if target is .Resource { .. } {
+            return ["$value$known"]
+        }
+        let out: Vec<str> = []
+        for i in 0..150 {
+            out.push("$value$i")
+        }
+        out
+    }
+}
+
+/// A reply, whole, to a request with the 2026-07-28 metadata.
+priv fn request(method: str, params: str) -> str needs { Toolbox, Resources, Prompts, Completions, Session } {
+    let comma: str = if params.is_empty() { "" } else { "," }
+    handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$META$comma$params}}", about()) ?? ""
+}
+
+priv fn old(method: str, params: str) -> str needs { Toolbox, Resources, Prompts, Completions, Session } {
+    handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params}}", about()) ?? ""
+}
+
+test "only what is offered is declared and answered" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let all = request("server/discover", "")
+        assert all.contains("\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"subscribe\":true,\"listChanged\":true},\"prompts\":{\"listChanged\":true},\"completions\":{}}")
+        assert all.contains("\"instructions\":\"Be nice\"") && all.contains("\"title\":\"Full\"") && all.contains("\"ttlMs\":5000")
+        let few = About { name: "x", version: "1", tools: false, prompts: true }
+        let hello = handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", few) ?? ""
+        assert hello.contains("\"capabilities\":{\"prompts\":{}}")
+        for method in ["tools/list", "tools/call", "resources/list", "resources/read", "completion/complete"] {
+            assert (handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\"}", few) ?? "").contains("-32601")
+        }
+    }
+}
+
+test "tools answer with every kind of content" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let list = request("tools/list", "")
+        assert list.contains("\"title\":\"Draw\"") && list.contains("\"outputSchema\":{\"type\":\"object\"}") && list.contains("\"annotations\":{\"readOnlyHint\":true}")
+        let said = request("tools/call", "\"name\":\"draw\"")
+        assert said.contains("{\"type\":\"text\",\"text\":\"hi\",\"annotations\":{\"priority\":1}}")
+        assert said.contains("{\"type\":\"image\",\"data\":\"AQID\",\"mimeType\":\"image/png\"}")
+        assert said.contains("{\"type\":\"audio\",\"data\":\"/w==\",\"mimeType\":\"audio/wav\"}")
+        assert said.contains("{\"type\":\"resource_link\",\"uri\":\"file:///a\",\"name\":\"a\",\"size\":3}")
+        assert said.contains("{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///b\",\"blob\":\"AA==\"}}")
+        let sent = Session.take()
+        assert sent.len() == 2
+        assert sent[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"p\",\"progress\":1,\"total\":2,\"message\":\"half\"}}"
+        // Nobody asked to be told here.
+        let _ = old("tools/call", "\"name\":\"draw\"")
+        assert Session.take().len() == 0
+        let data = request("tools/call", "\"name\":\"data\"")
+        assert data.contains("\"structuredContent\":{\"a\":1}") && data.contains("\"text\":\"{ \\\"a\\\": 1 }\"")
+    }
+}
+
+test "a tool can ask the client for input" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let first = request("tools/call", "\"name\":\"ask\"")
+        assert first.contains("\"resultType\":\"input_required\"") && first.contains("\"requestState\":\"s1\"") && first.contains("\"inputRequests\":{\"k\":")
+        let second = request("tools/call", "\"name\":\"ask\",\"requestState\":\"s1\",\"inputResponses\":{\"k\":{\"action\":\"accept\"}}")
+        assert second.contains("s1{\\\"k\\\":{\\\"action\\\":\\\"accept\\\"}}") && second.contains("\"resultType\":\"complete\"")
+        // Not what the client said it can do.
+        let sample = request("tools/call", "\"name\":\"ask\",\"arguments\":{\"sample\":1}")
+        assert sample.contains("-32021") && sample.contains("\"requiredCapabilities\":{\"sampling\":{}}")
+        assert request("tools/call", "\"name\":\"ask\",\"arguments\":{\"url\":1}").contains("{\"elicitation\":{\"url\":{}}}")
+        assert request("tools/call", "\"name\":\"ask\",\"arguments\":{\"bad\":1}").contains("-32603")
+        assert request("tools/call", "\"name\":\"ask\",\"arguments\":{\"empty\":1}").contains("-32603")
+        assert old("tools/call", "\"name\":\"ask\"").contains("-32603")
+        assert request("tools/call", "\"name\":\"ask\",\"inputResponses\":3").contains("-32602")
+        assert request("tools/call", "\"name\":\"ask\",\"requestState\":3").contains("-32602")
+    }
+}
+
+test "resources are listed and read" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        assert request("resources/list", "").contains("{\"uri\":\"file:///1\",\"name\":\"1\",\"mimeType\":\"text/plain\"}")
+        assert request("resources/templates/list", "").contains("\"resourceTemplates\":[{\"uriTemplate\":\"file:///{n}\",\"name\":\"any\"}]")
+        let one = request("resources/read", "\"uri\":\"file:///1\"")
+        assert one.contains("\"contents\":[{\"uri\":\"file:///1\",\"mimeType\":\"text/plain\",\"text\":\"one\"}]") && one.contains("\"ttlMs\":5000")
+        assert request("resources/read", "\"uri\":\"file:///2\"").contains("-32603")
+        for gone in ["file:///3", "file:///9"] {
+            let said = request("resources/read", "\"uri\":\"$gone\"")
+            assert said.contains("-32602") && said.contains("\"data\":{\"uri\":\"$gone\"}")
+            assert old("resources/read", "\"uri\":\"$gone\"").contains("-32002")
+        }
+        assert request("resources/read", "").contains("-32602")
+    }
+}
+
+test "prompts check their arguments" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        assert request("prompts/list", "").contains("\"arguments\":[{\"name\":\"code\",\"required\":true},{\"name\":\"tone\",\"required\":false}]")
+        let said = request("prompts/get", "\"name\":\"review\",\"arguments\":{\"code\":\"x\"}")
+        assert said.contains("\"description\":\"d\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\"") && said.contains("\"role\":\"assistant\"")
+        assert !said.contains("ttlMs")
+        assert request("prompts/get", "\"name\":\"review\"").contains("missing argument: code")
+        assert request("prompts/get", "\"name\":\"other\"").contains("-32602")
+        assert request("prompts/get", "\"name\":\"review\",\"arguments\":{\"code\":1}").contains("-32602")
+    }
+}
+
+test "completions have at most 100 values" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let many = request("completion/complete", "\"ref\":{\"type\":\"ref/prompt\",\"name\":\"review\"},\"argument\":{\"name\":\"code\",\"value\":\"v\"}")
+        assert many.contains("\"v99\"]") && !many.contains("\"v100\"") && many.contains("\"total\":150,\"hasMore\":true")
+        let one = request("completion/complete", "\"ref\":{\"type\":\"ref/resource\",\"uri\":\"file:///{n}\"},\"argument\":{\"name\":\"n\",\"value\":\"v\"},\"context\":{\"arguments\":{\"a\":\"b\"}}")
+        assert one.contains("[\"v{\\\"a\\\":\\\"b\\\"}\"],\"total\":1,\"hasMore\":false")
+        for bad in [
+            "\"argument\":{\"name\":\"n\",\"value\":\"v\"}",
+            "\"ref\":{\"type\":\"ref/x\"},\"argument\":{\"name\":\"n\",\"value\":\"v\"}",
+            "\"ref\":{\"type\":\"ref/prompt\",\"name\":\"no\"},\"argument\":{\"name\":\"n\",\"value\":\"v\"}",
+            "\"ref\":{\"type\":\"ref/prompt\",\"name\":\"review\"},\"argument\":{\"name\":\"n\"}",
+            "\"ref\":{\"type\":\"ref/prompt\",\"name\":\"review\"},\"argument\":{\"name\":\"nope\",\"value\":\"\"}",
+        ] {
+            assert request("completion/complete", bad).contains("-32602")
+        }
+    }
+}
+
+test "lists come in pages" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let small = About { page_size: 2, ..about() }
+        let first = handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}", small) ?? ""
+        assert first.contains("file:///2") && !first.contains("file:///3") && first.contains("\"nextCursor\":\"2\"")
+        let second = handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\",\"params\":{\"cursor\":\"2\"}}", small) ?? ""
+        assert second.contains("file:///3") && !second.contains("file:///2") && !second.contains("nextCursor")
+        for bad in ["\"0\"", "\"1\"", "\"4\"", "\"x\"", "2", "\"02\""] {
+            assert (handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\",\"params\":{\"cursor\":$bad}}", small) ?? "").contains("-32602")
+        }
+    }
+}
+
+test "subscriptions say what they honour and get only that" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        assert request("subscriptions/listen", "\"notifications\":{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"file:///1\"]}").is_empty()
+        let ack = Session.take()
+        assert ack.len() == 1
+        assert ack[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":1},\"notifications\":{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"file:///1\"]}}}"
+        changed(Change.Tools)
+        changed(Change.Prompts)
+        changed(Change.Resource { uri: "file:///1" })
+        changed(Change.Resource { uri: "file:///2" })
+        let sent = Session.take()
+        assert sent.len() == 2
+        assert sent[0].contains("tools/list_changed") && sent[0].contains("subscriptionId\":1")
+        assert sent[1].contains("resources/updated") && sent[1].contains("\"uri\":\"file:///1\"")
+        close_all()
+        let bye = Session.take()
+        assert bye.len() == 1 && bye[0].contains("\"id\":1,\"result\":{\"resultType\":\"complete\"")
+        // Cancelled by the client: nothing more is sent for it.
+        let _ = request("subscriptions/listen", "\"notifications\":{\"toolsListChanged\":true}")
+        let _ = Session.take()
+        assert handle_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}", about()).is_none()
+        changed(Change.Tools)
+        close_all()
+        assert Session.take().len() == 0
+        assert request("subscriptions/listen", "").contains("-32602")
+        // A server that never changes says so.
+        let fixed = About { changes: false, ..about() }
+        let _ = handle_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscriptions/listen\",\"params\":{$META,\"notifications\":{\"toolsListChanged\":true}}}", fixed)
+        assert Session.take()[0].contains("\"notifications\":{}")
+    }
+}
+
+test "clients with a handshake hear of the lists and subscribe by resource" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let _ = old("initialize", "")
+        assert old("resources/subscribe", "\"uri\":\"file:///1\"").contains("\"result\":{}")
+        changed(Change.Prompts)
+        changed(Change.Resource { uri: "file:///1" })
+        let sent = Session.take()
+        assert sent.len() == 2
+        assert sent[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\",\"params\":{}}"
+        assert sent[1].contains("\"params\":{\"uri\":\"file:///1\"}")
+        let _ = old("resources/unsubscribe", "\"uri\":\"file:///1\"")
+        changed(Change.Resource { uri: "file:///1" })
+        close_all()
+        assert Session.take().len() == 0
+        assert request("resources/subscribe", "\"uri\":\"file:///1\"").contains("-32601")
+    }
+}
+
+priv fn post(method: str, name: str, more: Vec<Header>, params: str) -> HttpReply needs { Toolbox, Resources, Prompts, Completions, Session } {
+    let headers: Vec<Header> = [
+        Header { name: "mcp-protocol-version", value: "2026-07-28" },
+        Header { name: "MCP-METHOD", value: method.clone() },
+    ]
+    if !name.is_empty() {
+        headers.push(Header { name: "Mcp-Name", value: name.clone() })
+    }
+    for one in more {
+        headers.push(one.clone())
+    }
+    let comma: str = if params.is_empty() { "" } else { "," }
+    http_answer(HttpRequest { method: "POST", headers: headers, body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$META$comma$params}}" }, about(), ["http://ok"])
+}
+
+test "http answers with JSON, a stream or a status" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let list = post("tools/list", "", [], "")
+        assert list.status == 200 && list.headers[0].value == "application/json" && list.listener.is_none()
+        assert post("nope", "", [], "").status == 404
+        assert post("tools/list", "", [Header { name: "Origin", value: "http://evil" }], "").status == 403
+        assert post("tools/list", "", [Header { name: "Origin", value: "http://ok" }], "").status == 200
+        // Progress makes it a stream with the reply at the end.
+        let drawn = post("tools/call", "draw", [], "\"name\":\"draw\"")
+        assert drawn.headers[0].value == "text/event-stream" && drawn.headers[2].name == "X-Accel-Buffering"
+        assert drawn.body.starts_with("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"")
+        assert drawn.body.contains("\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\"") && drawn.body.ends_with("\n\n")
+        let open = post("subscriptions/listen", "", [], "\"notifications\":{\"toolsListChanged\":true}")
+        let .Some(who) = open.listener else { assert false; return }
+        assert open.body.contains("acknowledged") && notification(who, Change.Tools).is_some() && notification(who, Change.Prompts).is_none()
+        // Nothing of it is left for the next request.
+        assert post("tools/list", "", [], "").listener.is_none()
+        for method in ["GET", "DELETE"] {
+            let said = http_answer(HttpRequest { method: method.clone(), headers: [], body: "" }, about(), [])
+            assert said.status == 405 && said.headers[0].value == "POST"
+        }
+        assert http_answer(HttpRequest { method: "POST", headers: [], body: "{" }, about(), []).status == 400
+    }
+}
+
+test "http headers have to match the body" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$META}}"
+        let version = Header { name: "MCP-Protocol-Version", value: "2026-07-28" }
+        let cases: Vec<Vec<Header>> = [
+            [Header { name: "Mcp-Method", value: "tools/list" }],
+            [version.clone()],
+            [version.clone(), Header { name: "Mcp-Method", value: "tools/call" }],
+            [Header { name: "MCP-Protocol-Version", value: "2025-11-25" }, Header { name: "Mcp-Method", value: "tools/list" }],
+        ]
+        for headers in cases {
+            let said = http_answer(HttpRequest { method: "POST", headers: headers.clone(), body: body.clone() }, about(), [])
+            assert said.status == 400 && said.body.contains("-32020") && said.body.contains("\"id\":1")
+        }
+        let strange = http_answer(HttpRequest { method: "POST", headers: [Header { name: "MCP-Protocol-Version", value: "1900-01-01" }], body: body.replace("2026-07-28", "1900-01-01") }, about(), [])
+        assert strange.status == 400 && strange.body.contains("-32022")
+        assert post("tools/call", "", [], "\"name\":\"data\"").status == 400
+        assert post("tools/call", "draw", [], "\"name\":\"data\"").status == 400
+        assert post("tools/call", "=?base64?ZGF0YQ==?=", [], "\"name\":\"data\"").status == 200
+        assert post("tools/call", "=?base64?%%?=", [], "\"name\":\"data\"").body.contains("-32020")
+        assert post("resources/read", "file:///1", [], "\"uri\":\"file:///1\"").status == 200
+        // The parameters a tool marks with x-mcp-header.
+        let place = Header { name: "Mcp-Param-Region", value: "=?base64?SGVsbG8sIOS4lueVjA==?=" }
+        let ok = "\"name\":\"sql\",\"arguments\":{\"region\":\"Hello, 世界\",\"in\":{\"n\":42}}"
+        assert post("tools/call", "sql", [place.clone(), Header { name: "Mcp-Param-N", value: "42.0" }], ok).status == 200
+        assert post("tools/call", "sql", [place.clone(), Header { name: "Mcp-Param-N", value: "43" }], ok).status == 400
+        assert post("tools/call", "sql", [place.clone()], ok).status == 400
+        assert post("tools/call", "sql", [], "\"name\":\"sql\",\"arguments\":{\"region\":null}").status == 200
+        assert post("tools/call", "sql", [place.clone()], "\"name\":\"sql\"").status == 400
+    }
+}
+
+test "http serves older clients without sessions" {
+    provide { Session.Kept(), Toolbox.Rich(), Resources.Two(), Prompts.One(), Completions.Many() } {
+        let hello = http_answer(HttpRequest { method: "POST", headers: [], body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}" }, about(), [])
+        assert hello.status == 200 && hello.body.contains("2025-06-18") && !hello.body.contains("listChanged") && hello.listener.is_none()
+        let old_header = Header { name: "MCP-Protocol-Version", value: "2025-06-18" }
+        let note = http_answer(HttpRequest { method: "POST", headers: [old_header.clone()], body: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" }, about(), [])
+        assert note.status == 202 && note.body.is_empty()
+        assert http_answer(HttpRequest { method: "POST", headers: [old_header.clone()], body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" }, about(), []).status == 200
+    }
+}

@@ -1,0 +1,191 @@
+/// Messages the server sends by itself: progress and change notifications.
+namespace mcp
+
+/// Something the clients that subscribed to it want to know.
+pub enum Change {
+    /// The list of tools is no longer the one it was.
+    Tools,
+    Prompts,
+    Resources,
+    /// The contents of one resource.
+    Resource { uri: str },
+}
+
+/// A client waiting for changes.
+pub struct Listener {
+    /// The `id`, as JSON, of the `subscriptions/listen` request. Empty for a client that opened
+    /// with `initialize`, which hears of the lists without asking.
+    id: str
+    tools: bool
+    prompts: bool
+    resources: bool
+    uris: Vec<str>
+}
+
+/// The connection with the client, for what isn't the answer to a request.
+pub service Session {
+    /// Sends one message, without its line break.
+    fn send(message: str);
+    fn listeners() -> Vec<Listener>;
+    fn set_listeners(all: Vec<Listener>);
+    /// Takes the messages that are waiting to go out, if this session keeps them.
+    fn take() -> Vec<str>;
+}
+
+/// Drops everything.
+pub layer Session.None(): Session {
+    fn send(_message: str) {}
+    fn listeners() -> Vec<Listener> { [] }
+    fn set_listeners(_all: Vec<Listener>) {}
+    fn take() -> Vec<str> { [] }
+}
+
+/// Writes to standard output as it goes. For `serve_all`.
+pub layer Session.Stdio(): Session needs { std.sys.Stdio } {
+    let all_listeners: std.sync.Shared<std.sync.Mutex<Vec<Listener>>> = std.sync.Shared.new_mutex<Vec<Listener>>([])
+
+    fn send(message: str) {
+        // When nobody reads any more, standard input closes too and that ends the server.
+        try { std.sys.Stdio.write_out(std.bytes.of_str("$message\n"))? } catch { std.sys.IoError { .. } => () }
+    }
+    fn listeners() -> Vec<Listener> {
+        std.sync.Shared.with_mutex<Vec<Listener>, Vec<Listener>>(all_listeners, |mut v: Vec<Listener>| { v.clone() })
+    }
+    fn set_listeners(all: Vec<Listener>) {
+        std.sync.Shared.with_mutex<Vec<Listener>, ()>(all_listeners, |mut v: Vec<Listener>| { v = all.clone() })
+    }
+    fn take() -> Vec<str> { [] }
+}
+
+/// Keeps the messages until `take`. For `http_answer`, one for each request being served.
+pub layer Session.Kept(): Session {
+    let all_listeners: std.sync.Shared<std.sync.Mutex<Vec<Listener>>> = std.sync.Shared.new_mutex<Vec<Listener>>([])
+    let waiting: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn send(message: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(waiting, |mut v: Vec<str>| { v.push(message.clone()) })
+    }
+    fn listeners() -> Vec<Listener> {
+        std.sync.Shared.with_mutex<Vec<Listener>, Vec<Listener>>(all_listeners, |mut v: Vec<Listener>| { v.clone() })
+    }
+    fn set_listeners(all: Vec<Listener>) {
+        std.sync.Shared.with_mutex<Vec<Listener>, ()>(all_listeners, |mut v: Vec<Listener>| { v = all.clone() })
+    }
+    fn take() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(waiting, |mut v: Vec<str>| {
+            let out = v.clone()
+            v = []
+            out
+        })
+    }
+}
+
+/// Tells the client how far a request has got, if it asked to be told. `done` has to grow from
+/// one call to the next. Leave `total` as `.None` when it isn't known.
+pub fn progress(ask: Ask, done: u64, total: Option<u64>, message: str) needs { Session } {
+    if ask.progress_token.is_empty() {
+        return
+    }
+    let out: str = ""
+    member(mut out, "progressToken", ask.progress_token)
+    member(mut out, "progress", "$done")
+    if total is .Some(n) {
+        member(mut out, "total", "$n")
+    }
+    words(mut out, "message", message)
+    Session.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{$out}}")
+}
+
+/// The notification of `change` for `who`, or `.None` if it isn't one it subscribed to.
+pub fn notification(who: Listener, change: Change) -> Option<str> {
+    let extra: str = ""
+    let wanted: bool = false
+    let method: str = match change {
+        .Tools => {
+            wanted = who.tools
+            "tools/list_changed"
+        }
+        .Prompts => {
+            wanted = who.prompts
+            "prompts/list_changed"
+        }
+        .Resources => {
+            wanted = who.resources
+            "resources/list_changed"
+        }
+        .Resource { uri } => {
+            for one in who.uris {
+                if one == uri {
+                    wanted = true
+                }
+            }
+            member(mut extra, "uri", quote(uri))
+            "resources/updated"
+        }
+    }
+    if !wanted {
+        return .None
+    }
+    let params: str = ""
+    if !who.id.is_empty() {
+        member(mut params, "_meta", "{\"io.modelcontextprotocol/subscriptionId\":${who.id}}")
+    }
+    if !extra.is_empty() {
+        params.push(if params.is_empty() { "" } else { "," })
+        params.push(extra)
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/$method\",\"params\":{$params}}")
+}
+
+/// What ends a subscription in good order when the server is the one to stop.
+pub fn goodbye(who: Listener) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${who.id},\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${who.id}}}}"
+}
+
+/// Tells every client that subscribed to it about `change`. `About.changes` has to be on.
+pub fn changed(change: Change) needs { Session } {
+    for who in Session.listeners() {
+        if notification(who, change) is .Some(message) {
+            Session.send(message)
+        }
+    }
+}
+
+/// Puts `who` in the place of the listener with the same id.
+fn listen(who: Listener) needs { Session } {
+    let kept: Vec<Listener> = []
+    for one in Session.listeners() {
+        if one.id != who.id {
+            kept.push(one.clone())
+        }
+    }
+    kept.push(who.clone())
+    Session.set_listeners(kept)
+}
+
+/// Whether there was a listener with that id.
+fn forget(id: str) -> bool needs { Session } {
+    let kept: Vec<Listener> = []
+    let found: bool = false
+    for one in Session.listeners() {
+        if one.id == id {
+            found = true
+        } else {
+            kept.push(one.clone())
+        }
+    }
+    if found {
+        Session.set_listeners(kept)
+    }
+    found
+}
+
+/// Ends every subscription in good order.
+fn close_all() needs { Session } {
+    for one in Session.listeners() {
+        if !one.id.is_empty() {
+            Session.send(goodbye(one))
+        }
+    }
+    Session.set_listeners([])
+}

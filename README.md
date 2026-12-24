@@ -1,11 +1,11 @@
 # blood-mcp
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server library for
-[Blood](https://github.com/anomalyco/blood), over stdio. You write the tools; it does the
-handshake, `tools/list`, `tools/call`, errors and notifications.
+[Blood](https://github.com/anomalyco/blood), over stdio or HTTP: tools, resources, prompts,
+completions, subscriptions and progress. You write what the server offers; it speaks the protocol.
 
 ```
-Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.3.0" } }
+Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.4.0" } }
 ```
 
 ```
@@ -26,7 +26,37 @@ pub fn main() -> u8 {
 }
 ```
 
-Arguments arrive as JSON text; read them with `std.json`. Tools only: no resources or prompts.
+Arguments arrive as JSON text; read them with `std.json`.
+
+## Beyond text tools
+
+`serve` is the short way. For the rest, provide these services and call `serve_all(about)`:
+
+| Service | What you write | If you don't offer it |
+| --- | --- | --- |
+| `Toolbox` | tools that answer with images, audio, files or data, or ask the client for input | `Toolbox.None()` |
+| `Resources` | a list, templates and `read` | `Resources.None()` |
+| `Prompts` | a list and `get` | `Prompts.None()` |
+| `Completions` | values for an argument being typed | `Completions.None()` |
+| `Session` | nothing: use `Session.Stdio()` | |
+
+```
+let about = mcp.About { name: "mine", version: "1.0.0", resources: true, changes: true }
+provide { std.sys.Host, mcp.Session.Stdio(), mcp.Toolbox.Mine(), mcp.Resources.Mine(), mcp.Prompts.None(), mcp.Completions.None() } {
+    try { mcp.serve_all(about)? } catch { std.sys.IoError { .. } => return 1 }
+}
+```
+
+- `progress(ask, done, total, message)` tells the client how far a call has got.
+- `changed(mcp.Change.Tools)` tells the clients that subscribed.
+- `fail mcp.InputNeeded { requests, state }` asks the user or the model something; the client calls
+  again with the answer in `ask.responses`.
+
+## HTTP
+
+`http_answer(request, about, origins)` is the Streamable HTTP transport without the sockets: it takes
+the request your HTTP server read and gives the status, headers and body to send back. Listen on
+127.0.0.1 unless you check who the client is.
 
 `client_config(client, name, command)` gives the settings that make Claude Code, OpenCode or Cursor
 start your server.
@@ -35,13 +65,18 @@ start your server.
 
 | Document | What is covered |
 | --- | --- |
-| [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) | stdio transport, per-request `_meta`, `server/discover`, `tools/list`, `tools/call` |
-| MCP 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 | the same tools after an `initialize` handshake, `ping`, and batches |
+| [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) | all a server does, over stdio and Streamable HTTP, but for what is below |
+| MCP 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 | the same after an `initialize` handshake, `ping`, `resources/subscribe` and batches |
 | [JSON-RPC 2.0](https://www.jsonrpc.org/specification) | requests, notifications, batches and error codes |
 
-Not covered: the HTTP transport, resources, prompts, subscriptions, progress, cancellation (calls
-run one at a time, so there is nothing to cancel by the time it is read) and asking the client for
-more input. `inputSchema` is sent, not checked: your tool gets the arguments as they came and
-should fail with a `ToolError` that says what is wrong with them.
+Not covered:
+
+- Logging, which 2026-07-28 deprecates and tells new servers not to adopt; authorization, which is
+  for your HTTP server; and the optional extensions.
+- For older clients, asking for input, and over HTTP sessions and the `GET` stream, which are optional.
+- Requests are answered one at a time, so by the time a cancellation is read there is nothing to
+  cancel but subscriptions.
+- `inputSchema` and `outputSchema` are sent, not checked: a tool gets the arguments as they came, and
+  should fail with a `ToolError` that says what is wrong with them.
 
 `blood test` runs the tests. MIT license.

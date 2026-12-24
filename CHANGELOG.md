@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+The rest of the 2026-07-28 specification for servers. `Tools`, `handle` and `serve` stay as they were.
+
+- `serve_all` and `handle_all`, with resources, templates, prompts and completions.
+- Tools that answer with images, audio, links, embedded resources and structured data, with titles,
+  annotations, icons and output schemas.
+- `subscriptions/listen` and `changed`, progress, lists in pages, and asking the client for input.
+- `http_answer`: the Streamable HTTP transport, with its checks of `Origin` and of the headers.
+
 ## 0.3.0
 
 Read against the MCP specification and JSON-RPC 2.0:
