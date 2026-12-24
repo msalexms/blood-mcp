@@ -1,15 +1,25 @@
 # blood-mcp
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server library for
-[Blood](https://github.com/anomalyco/blood), over stdio or HTTP: tools, resources, prompts,
-completions, subscriptions and progress. You write what the server offers; it speaks the protocol.
+**A [Model Context Protocol](https://modelcontextprotocol.io) server library for Blood.** Over stdio or HTTP: tools, resources, prompts, completions, subscriptions and progress. You write what the server offers; it speaks the protocol. No dependencies.
 
-```
-Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.4.1" } }
+Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
+
+## Install
+
+In your `package.blood`:
+
+```blood
+deps: [
+    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.1" }, caps: [.Stdio] }
+]
 ```
 
-```
-layer mcp.Tools.Mine(): mcp.Tools {
+Then run `blood pkg lock`.
+
+## Use
+
+```blood
+layer Mine(): mcp.Tools {
     fn list() -> Vec<mcp.Tool> {
         [mcp.Tool { name: "hello", description: "Greets", input_schema: "{\"type\":\"object\"}" }]
     }
@@ -19,7 +29,7 @@ layer mcp.Tools.Mine(): mcp.Tools {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, mcp.Tools.Mine() } {
+    provide { std.sys.Host, Mine() } {
         try { mcp.serve("mine", "1.0.0")? } catch { std.sys.IoError { .. } => return 1 }
     }
     0
@@ -40,9 +50,11 @@ Arguments arrive as JSON text; read them with `std.json`.
 | `Completions` | values for an argument being typed | `Completions.None()` |
 | `Session` | nothing: use `Session.Stdio()` | |
 
-```
+With your own `layer MyTools(): mcp.Toolbox` and `layer MyResources(): mcp.Resources`:
+
+```blood
 let about = mcp.About { name: "mine", version: "1.0.0", resources: true, changes: true }
-provide { std.sys.Host, mcp.Session.Stdio(), mcp.Toolbox.Mine(), mcp.Resources.Mine(), mcp.Prompts.None(), mcp.Completions.None() } {
+provide { std.sys.Host, mcp.Session.Stdio(), MyTools(), MyResources(), mcp.Prompts.None(), mcp.Completions.None() } {
     try { mcp.serve_all(about)? } catch { std.sys.IoError { .. } => return 1 }
 }
 ```
@@ -79,4 +91,12 @@ Not covered:
 - `inputSchema` and `outputSchema` are sent, not checked: a tool gets the arguments as they came, and
   should fail with a `ToolError` that says what is wrong with them.
 
-`blood test` runs the tests. MIT license.
+## Develop
+
+```sh
+blood test
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
