@@ -7,7 +7,7 @@ cd "$(mktemp -d)"
 # block N: the N-th piece of Blood in the README.
 block() { awk -v want="$1" '/^```blood/ {n++; on=1; next} /^```/ {on=0} on && n==want' "$repo/README.md"; }
 {
-    echo 'Package { name: "app" src: "." entry: "app.main"'
+    echo 'Package { name: "app", src: ".", entry: "app.main",'
     block 1 | sed "s|https://github.com/msalexms/blood-mcp|file://$repo|"
     echo '}'
 } > package.blood
