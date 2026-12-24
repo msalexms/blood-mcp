@@ -5,7 +5,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server library for
 completions, subscriptions and progress. You write what the server offers; it speaks the protocol.
 
 ```
-Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.4.0" } }
+Dep { name: "mcp", source: .Git { url: "https://github.com/OWNER/blood-mcp", tag: "v0.4.1" } }
 ```
 
 ```

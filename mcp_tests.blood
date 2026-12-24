@@ -161,3 +161,10 @@ test "a reply never has a line break inside" {
         assert !ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lines\"}}").contains("\n")
     }
 }
+
+test "a subscription to a server that never changes is acknowledged" {
+    provide { Tools.Echo() } {
+        let said = ask("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"subscriptions/listen\",\"params\":{$MODERN,\"notifications\":{\"toolsListChanged\":true}}}")
+        assert said.contains("notifications/subscriptions/acknowledged") && said.contains("subscriptionId\":7") && said.contains("\"notifications\":{}")
+    }
+}

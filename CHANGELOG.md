@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- `serve` and `handle` acknowledge `subscriptions/listen`. They left the client waiting.
+
 ## 0.4.0
 
 The rest of the 2026-07-28 specification for servers. `Tools`, `handle` and `serve` stay as they were.

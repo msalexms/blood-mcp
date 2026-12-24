@@ -174,8 +174,14 @@ priv fn request_id(value: std.json.Value) -> Option<str> {
 /// Answers one JSON-RPC message with the tools of `Tools`, or `.None` for what gets no reply:
 /// notifications and responses. It keeps nothing between calls.
 pub fn handle(line: str, server_name: str, server_version: str) -> Option<str> needs { Tools } {
-    provide { Toolbox.Simple(), Resources.None(), Prompts.None(), Completions.None(), Session.None() } {
-        handle_all(line, About { name: server_name.clone(), version: server_version.clone() })
+    provide { Toolbox.Simple(), Resources.None(), Prompts.None(), Completions.None(), Session.Kept() } {
+        let answered = handle_all(line, About { name: server_name.clone(), version: server_version.clone() })
+        if answered.is_some() {
+            return answered
+        }
+        // A subscription isn't answered but acknowledged, here with nothing in it.
+        let sent = Session.take()
+        if sent.len() > 0 { .Some(sent[0].clone()) } else { .None }
     }
 }
 
@@ -776,7 +782,7 @@ priv fn answer(request: std.json.Value, about: About) -> Option<str> needs { Too
 /// Reads messages from standard input until it closes, writing each reply on its own line.
 /// The server has the tools of `Tools` and nothing else.
 pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { Toolbox.Simple(), Resources.None(), Prompts.None(), Completions.None(), Session.None() } {
+    provide { Toolbox.Simple(), Resources.None(), Prompts.None(), Completions.None(), Session.Stdio() } {
         serve_all(About { name: server_name.clone(), version: server_version.clone() })?
     }
 }
