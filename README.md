@@ -1,6 +1,12 @@
 # blood-mcp
 
-**A [Model Context Protocol](https://modelcontextprotocol.io) server library for Blood.** Over stdio or HTTP: tools, resources, prompts, completions, subscriptions and progress. You write what the server offers; it speaks the protocol. No dependencies.
+**A [Model Context Protocol](https://modelcontextprotocol.io) server library for Blood, written from the specification.** Tools, resources, prompts, completions, subscriptions and progress. You write what the server offers; it speaks the protocol. It runs no other program and links no C library. No dependencies.
+
+MCP defines two ways for a client to reach a server, and both are written here:
+
+- **stdio**: the client starts your program and they talk through its standard input and output.
+- **Streamable HTTP**: the library reads the requests and builds the answers. The one part it leaves
+  to you is the socket, so it fits in any HTTP server.
 
 Requires Blood 0.0.19. Blood is pre-alpha, so expect this library to change with it.
 
@@ -10,7 +16,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.1" }, caps: [.Stdio] }
+    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.2" }, caps: [.Stdio] }
 ]
 ```
 

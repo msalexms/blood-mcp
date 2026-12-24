@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- The README says what stdio and HTTP mean here, and what is left to you. The code is the same.
+
 ## 0.4.1
 
 - `serve` and `handle` acknowledge `subscriptions/listen`. They left the client waiting.
