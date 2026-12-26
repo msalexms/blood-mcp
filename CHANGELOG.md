@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4
+
+- A message that is too long gets an error as its answer. Before, the server ended without a word.
+
 ## 0.4.2
 
 - The README says what stdio and HTTP mean here, and what is left to you. The code is the same.

@@ -16,7 +16,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.2" }, caps: [.Stdio] }
+    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.4" }, caps: [.Stdio] }
 ]
 ```
 
