@@ -791,6 +791,8 @@ pub fn serve(server_name: str, server_version: str) needs { Tools, std.sys.Stdio
 /// `Session.Stdio` for progress and change notifications to come out.
 pub fn serve_all(about: About) needs { Toolbox, Resources, Prompts, Completions, Session, std.sys.Stdio } fails { std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
+    // In the middle of a line that was too long.
+    let skipping: bool = false
     loop {
         if std.sys.Stdio.read_in(mut pending)? == 0 {
             break
@@ -803,7 +805,8 @@ pub fn serve_all(about: About) needs { Toolbox, Resources, Prompts, Completions,
             }
             let line: str = std.text.from_utf8_lossy(pending.view_range(0, end)).trim().clone()
             pending.consume(end + 1)
-            if line.is_empty() {
+            if skipping || line.is_empty() {
+                skipping = false
                 continue
             }
             if handle_all(line, about) is .Some(sent) {
@@ -811,7 +814,9 @@ pub fn serve_all(about: About) needs { Toolbox, Resources, Prompts, Completions,
             }
         }
         if pending.len() > MAX_LINE {
-            break
+            if !skipping { std.sys.Stdio.write_out(std.bytes.of_str("${refuse("null", INVALID_REQUEST, "the message is longer than $MAX_LINE bytes")}\n"))? }
+            skipping = true
+            pending.clear()
         }
     }
     close_all()

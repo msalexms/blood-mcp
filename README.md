@@ -9,7 +9,7 @@
 You write what the server offers; it speaks the protocol, over stdio or Streamable HTTP. It runs no
 other program, links no C library and has no dependencies.
 
-Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.4.2`](https://github.com/msalexms/blood-mcp/tree/v0.4.2). Blood is pre-alpha, so expect this library to change with it.
+Requires Blood 0.0.23. With Blood 0.0.19, use [`v0.4.4`](https://github.com/msalexms/blood-mcp/tree/v0.4.4). Blood is pre-alpha, so expect this library to change with it.
 
 ## Features
 
@@ -27,7 +27,7 @@ In your `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.3" }, caps: [.Stdio] }
+    Dep { name: "mcp", source: .Git { url: "https://github.com/msalexms/blood-mcp", tag: "v0.4.5" }, caps: [.Stdio] }
 ]
 ```
 

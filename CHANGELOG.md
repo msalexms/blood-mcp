@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.5
+
+For Blood 0.0.23. It does the same as 0.4.4, which is the one for Blood 0.0.19.
+
+## 0.4.4
+
+- A message that is too long gets an error as its answer. Before, the server ended without a word.
+
 ## 0.4.3
 
 For Blood 0.0.23. It does the same as 0.4.2, which is the one for Blood 0.0.19.
