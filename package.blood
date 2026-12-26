@@ -1,6 +1,6 @@
 /// A Model Context Protocol server over stdio: you provide the tools, it speaks the protocol.
 Package {
     name: "mcp"
-    version: "0.4.2"
+    version: "0.4.3"
     src: "."
 }

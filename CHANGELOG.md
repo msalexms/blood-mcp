@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+
+For Blood 0.0.23. It does the same as 0.4.2, which is the one for Blood 0.0.19.
+
 ## 0.4.2
 
 - The README says what stdio and HTTP mean here, and what is left to you. The code is the same.
